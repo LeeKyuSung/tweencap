@@ -469,6 +469,8 @@ final class AppModel: ObservableObject {
                 "interp_p50_ms": s.interpP50 * 1000, "interp_p95_ms": s.interpP95 * 1000,
                 "delay_ms": s.delay * 1000, "late_mids": s.lateMids, "drops": s.drops,
                 "late_shown": s.lateShown, "catch_ups": s.catchUps,
+                "fullscreen": view?.window?.styleMask.contains(.fullScreen) ?? false, "app_active": NSApp.isActive,
+                "cursor_hidden": cursorHidden, "mouse_idle_s": (now - lastMouseMove).rounded(),
                 "source_size": s.sourceSize, "interp_size": s.interpSize, "size_choice": s.sizeChoice,
                 "status": s.status, "vsync_hz": vsyncHz, "occluded": occluded,
                 "syphon": syphon != nil, "syphon_fps": syFps, "syphon_clients": sy?.hasClients ?? false,
@@ -488,20 +490,31 @@ final class AppModel: ObservableObject {
 }
 
 extension AppModel {
-    /// Called from tick (every 0.5 s). Hides the cursor only while the app is active and the window is full screen
+    /// Called from tick (every 0.5 s). Hides the cursor only while the app is active and the window is full screen.
+    /// Hiding once and only remembering it left the cursor visible whenever something else showed it again (switching
+    /// apps, screen updates, Universal Control) until the mouse moved. Now hide/unhide calls are kept in pairs, and
+    /// while the mouse stays still the cursor is hidden again on every tick.
     func hideIdleCursor(_ now: Double) {
         let mouse = NSEvent.mouseLocation
         if mouse != lastMouse {
             lastMouse = mouse
             lastMouseMove = now
-            cursorHidden = false
+            if cursorHidden {
+                NSCursor.unhide()
+                cursorHidden = false
+            }
             return
         }
         let fullscreen = view?.window?.styleMask.contains(.fullScreen) ?? false
-        if fullscreen && NSApp.isActive && !cursorHidden && now - lastMouseMove >= 2.0 {
-            NSCursor.setHiddenUntilMouseMoves(true)
+        let want = fullscreen && NSApp.isActive && now - lastMouseMove >= 2.0
+        if want && !cursorHidden {
+            NSCursor.hide()
             cursorHidden = true
+        } else if !want && cursorHidden {
+            NSCursor.unhide()
+            cursorHidden = false
         }
+        if want { NSCursor.setHiddenUntilMouseMoves(true) }
     }
 }
 
