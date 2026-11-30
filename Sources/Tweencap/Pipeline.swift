@@ -58,6 +58,10 @@ final class Pipeline: @unchecked Sendable {
         /// subtitle area repaired
         var fixCuts = 0
         var fixSubs = 0
+        /// Since the last call: in-between frames that were shown later than their time because they were made late,
+        /// and frames skipped while catching up on a backlog
+        var lateShown = 0
+        var catchUps = 0
     }
 
     private let lock = NSLock()
@@ -206,7 +210,11 @@ final class Pipeline: @unchecked Sendable {
             }
         }
         guard first >= 0 else { return nil }
-        let idx = count > 3 ? latest : first
+        // When several frames are due at once, skip only one per refresh so the window catches up gradually.
+        // Jumping straight to the latest due frame skipped several frames at once and looked like a teleport.
+        // Only a large backlog (more than 6 due frames) still jumps to the latest.
+        let idx = count > 6 ? latest : (count >= 3 ? first + 1 : first)
+        if idx > first { counters.catchUps += idx - first }
         let f = queue[idx]
         var stale = 0
         while stale < idx && queue[stale].displayTime < target - 0.1 { stale += 1 }
@@ -234,6 +242,8 @@ final class Pipeline: @unchecked Sendable {
             counters.drops = 0
             counters.fixCuts = 0
             counters.fixSubs = 0
+            counters.lateShown = 0
+            counters.catchUps = 0
             return s
         }
     }
@@ -370,6 +380,7 @@ final class Pipeline: @unchecked Sendable {
                 counters.lateMids += 1
                 return
             }
+            counters.lateShown += 1
             showAt = now
         }
         nextID += 1
@@ -397,18 +408,25 @@ final class Pipeline: @unchecked Sendable {
         }
         guard !required.isEmpty else { return }
         let sorted = required.sorted()
-        let p95 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
-        // At least 30 ms, so fewer in-between frames arrive too late; lowered by 5 ms every 2 s.
+        let worst = sorted[sorted.count - 1]
+        // At least 30 ms, so fewer in-between frames arrive too late.
         // At most 160 ms: the time from the capture card's timestamp until the frame reaches the app (USB) can be long,
         // and the required delay often exceeded 100 ms. Whenever it exceeded the cap, in-between frames were dropped
         // and the output fell to 44 to 52 fps.
+        // The target is the slowest of the last 90 frames (about 3 s) plus 6 ms. A 95th percentile target left a few
+        // percent of in-between frames late; each late one froze the picture for a frame and pushed the next ones back.
+        // The delay goes down by 2 ms every 5 s (every change shifts the display rhythm), or by 5 ms every 2 s when it
+        // is more than 15 ms above the target.
         let cap = 0.160
-        let target = min(max(p95 + 0.004, 0.030), cap)
+        let target = min(max(worst + 0.006, 0.030), cap)
         if target > delay {
             delay = target
-        } else if now - lastDelayUpdate > 2.0 {
-            delay = max(target, delay - 0.005)
-            lastDelayUpdate = now
+        } else {
+            let far = delay - target > 0.015
+            if now - lastDelayUpdate > (far ? 2.0 : 5.0) {
+                delay = max(target, delay - (far ? 0.005 : 0.002))
+                lastDelayUpdate = now
+            }
         }
         lock.withLock { counters.delay = delay }
     }

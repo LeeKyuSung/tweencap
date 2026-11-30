@@ -468,6 +468,7 @@ final class AppModel: ObservableObject {
                 "out_real": outReal, "out_mid": outMid,
                 "interp_p50_ms": s.interpP50 * 1000, "interp_p95_ms": s.interpP95 * 1000,
                 "delay_ms": s.delay * 1000, "late_mids": s.lateMids, "drops": s.drops,
+                "late_shown": s.lateShown, "catch_ups": s.catchUps,
                 "source_size": s.sourceSize, "interp_size": s.interpSize, "size_choice": s.sizeChoice,
                 "status": s.status, "vsync_hz": vsyncHz, "occluded": occluded,
                 "syphon": syphon != nil, "syphon_fps": syFps, "syphon_clients": sy?.hasClients ?? false,
