@@ -107,6 +107,8 @@ Layout:
 Tweencap is provided as is, without warranty and without a promise of support. Bug reports are welcome as GitHub
 issues; please include your Mac model, macOS version and capture card.
 
+Pull requests are not accepted for now. Please open an issue instead (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+
 <!-- Sponsor links (Ko-fi, toss.me, GitHub Sponsors) will be added here and in .github/FUNDING.yml. -->
 
 ## License
@@ -163,4 +165,5 @@ Xcode 26과 Metal Toolchain이 필요합니다(`xcodebuild -downloadComponent Me
 ### 지원과 라이선스
 
 있는 그대로 제공하며 보증이나 지원 약속은 없습니다. 버그는 GitHub 이슈로 알려 주세요(맥 모델, macOS 판, 캡처보드).
+코드 기여(풀 리퀘스트)는 당분간 받지 않습니다. 고칠 점은 이슈로 알려 주세요.
 라이선스는 GNU GPL v3.0이고, Syphon 프레임워크(BSD 라이선스)가 들어 있습니다.
