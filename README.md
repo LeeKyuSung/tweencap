@@ -109,7 +109,7 @@ issues; please include your Mac model, macOS version and capture card.
 
 Pull requests are not accepted for now. Please open an issue instead (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
-<!-- Sponsor links (Ko-fi, toss.me, GitHub Sponsors) will be added here and in .github/FUNDING.yml. -->
+If Tweencap is useful to you, you can support it on [Ko-fi](https://ko-fi.com/tweencap).
 
 ## License
 
@@ -166,4 +166,5 @@ Xcode 26과 Metal Toolchain이 필요합니다(`xcodebuild -downloadComponent Me
 
 있는 그대로 제공하며 보증이나 지원 약속은 없습니다. 버그는 GitHub 이슈로 알려 주세요(맥 모델, macOS 판, 캡처보드).
 코드 기여(풀 리퀘스트)는 당분간 받지 않습니다. 고칠 점은 이슈로 알려 주세요.
+후원은 [Ko-fi](https://ko-fi.com/tweencap)에서 받습니다.
 라이선스는 GNU GPL v3.0이고, Syphon 프레임워크(BSD 라이선스)가 들어 있습니다.

@@ -1,5 +1,4 @@
-# Sponsor links shown on the repository page. Fill these in once the accounts exist
-# (an all-comment file shows no sponsor button).
-# github: [LeeKyuSung]
-# ko_fi: your-ko-fi-name
-# custom: ["https://toss.me/your-toss-id"]
+# Sponsor links shown on the repository page.
+ko_fi: tweencap
+# github: [LeeKyuSung]                   # add once the GitHub Sponsors profile is live
+# custom: ["https://toss.me/your-toss-id"] # add once the toss.me link exists
