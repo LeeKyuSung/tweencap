@@ -1,0 +1,596 @@
+import AVFoundation
+import AppKit
+import FGCore
+import ImageIO
+import SwiftUI
+import UniformTypeIdentifiers
+
+// Command-line options (for testing and measurements)
+//   --file VIDEO --start SEC --length SEC   play a video file at real-time speed instead of a capture card (loops)
+//   --fg off                                start with interpolation off
+//   --midfix on|off                         start with in-between frame repair on or off (default off; [M] is remembered)
+//   --max-height 720                        upper limit for the interpolation height
+//   --interp-budget-ms 25                   time budget per interpolation when choosing the size (0 = no speed check)
+//   --fullscreen                            start in full screen
+//   --syphon off                            start with the Syphon output (OBS) off
+//   --window 640x360 · --minimize           set the window size, or minimize the window after start
+//   --log FILE.jsonl --autoquit SEC         write measurements every 0.5 s and quit after SEC seconds
+//   --snapshot PREFIX --snapshot-at SEC     save the first real and in-between frame after SEC seconds as PNG
+
+@main
+struct TweencapApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var model = AppModel.shared
+
+    var body: some Scene {
+        WindowGroup("Tweencap") {
+            ContentView()
+                .environmentObject(model)
+                .frame(minWidth: 320, minHeight: 180)
+                .onAppear { model.start() }
+        }
+        .defaultSize(width: 1280, height: 760)
+        .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button(loc("About Tweencap", "Tweencap 정보")) { About.show() }
+            }
+            CommandGroup(replacing: .newItem) {
+                Button(loc("Open Video File…", "영상 파일 열기…")) { model.openFilePanel() }
+                    .keyboardShortcut("o")
+            }
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var termSource: DispatchSourceSignal?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        // Quitting with SIGTERM (e.g. kill over SSH) goes through normal termination, so the Syphon server is taken
+        // down and no stale server is left in OBS's list.
+        signal(SIGTERM, SIG_IGN)
+        let s = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        s.setEventHandler { NSApp.terminate(nil) }
+        s.resume()
+        termSource = s
+        // Start right away even if the window does not come to the front. Starting only from the window's onAppear
+        // left capture, Syphon, logging and full screen idle when the app was launched behind other apps.
+        MainActor.assumeIsolated { AppModel.shared.start() }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
+struct LaunchOptions {
+    var file: URL?
+    var start: Double = 0
+    var length: Double?
+    var fgOff = false
+    /// --midfix on|off: start with in-between frame repair on or off. Without it, the remembered value (off at first)
+    var midFix: Bool?
+    var maxHeight: Int?
+    /// --interp-budget-ms: time budget per interpolation when choosing the size (0 = no speed check)
+    var interpBudgetMS: Double?
+    var fullscreen = false
+    var syphonOff = false
+    var windowSize: CGSize?
+    var minimize = false
+    var log: URL?
+    var autoquit: Double?
+    /// Save the first real and in-between frame after this many seconds as PNG (path prefix)
+    var snapshot: String?
+    var snapshotAt: Double = 5
+
+    static func parse(_ args: [String]) -> LaunchOptions {
+        var o = LaunchOptions()
+        var i = 1
+        func next() -> String? {
+            i += 1
+            return i < args.count ? args[i] : nil
+        }
+        while i < args.count {
+            switch args[i] {
+            case "--file": if let v = next() { o.file = URL(fileURLWithPath: v) }
+            case "--start": o.start = Double(next() ?? "") ?? 0
+            case "--length": o.length = Double(next() ?? "")
+            case "--fg": o.fgOff = next() == "off"
+            case "--midfix": o.midFix = next() == "on"
+            case "--max-height": o.maxHeight = Int(next() ?? "")
+            case "--interp-budget-ms": o.interpBudgetMS = Double(next() ?? "")
+            case "--fullscreen": o.fullscreen = true
+            case "--syphon": o.syphonOff = next() == "off"
+            case "--window":
+                let p = (next() ?? "").split(separator: "x").compactMap { Double($0) }
+                if p.count == 2 { o.windowSize = CGSize(width: p[0], height: p[1]) }
+            case "--minimize": o.minimize = true
+            case "--log": if let v = next() { o.log = URL(fileURLWithPath: v) }
+            case "--autoquit": o.autoquit = Double(next() ?? "")
+            case "--snapshot": o.snapshot = next()
+            case "--snapshot-at": o.snapshotAt = Double(next() ?? "") ?? 5
+            default: break  // ignore arguments added by the system
+            }
+            i += 1
+        }
+        return o
+    }
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    /// One per app, shared so the app delegate can start it before the window exists.
+    static let shared = AppModel()
+
+    /// Stats overlay ([I]). Off by default (it can cover parts of the game picture); the choice is remembered
+    @Published var showStats = UserDefaults.standard.object(forKey: "showStats") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(showStats, forKey: "showStats") }
+    }
+    /// Small fps counter at the top right ([P]). On by default; the choice is remembered.
+    /// Shows the fps sent to OBS while OBS is receiving (what viewers see), otherwise the fps drawn in the window
+    @Published var showFps = UserDefaults.standard.object(forKey: "showFps") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showFps, forKey: "showFps") }
+    }
+    @Published var fpsText = "--fps"
+    /// 0 red (below 45), 1 yellow (below 57.5), 2 green
+    @Published var fpsLevel = 2
+    @Published var showPanel = false
+    @Published var fgEnabled = true { didSet { pipeline.fgEnabled = fgEnabled } }
+    @Published var detailEnabled = true {
+        didSet {
+            view?.detailEnabled = detailEnabled
+            syphon?.detailEnabled = detailEnabled
+        }
+    }
+    @Published var syphonEnabled = true { didSet { updateSyphon() } }
+    /// In-between frame repair: the previous real frame at scene cuts, and only the subtitle area when subtitles break
+    /// (FGCore MidFixer). [M]. Off by default because it costs CPU and delay: on an M4 iMac with a 1080p source, the
+    /// app's average CPU went from 18% to 35% and the median delay from 36 ms to 51 ms, with fps unchanged.
+    /// The choice is remembered.
+    @Published var midFixEnabled = UserDefaults.standard.bool(forKey: "midFix") {
+        didSet {
+            pipeline.midFixEnabled = midFixEnabled
+            UserDefaults.standard.set(midFixEnabled, forKey: "midFix")
+        }
+    }
+    @Published var maxInterpHeight = 1080 { didSet { pipeline.maxInterpHeight = maxInterpHeight } }
+    @Published var statsText = loc("Starting", "시작 중")
+    @Published var videoDevices: [AVCaptureDevice] = []
+    @Published var audioDevices: [AVCaptureDevice] = []
+    @Published var selectedVideo = ""
+    @Published var selectedAudio = ""
+    @Published var message = ""
+    @Published var sourceName = loc("none", "없음")
+
+    let pipeline = Pipeline()
+    private var renderer: Renderer?
+    fileprivate weak var view: MetalLayerView?
+    private var source: FrameSource?
+    private var syphon: SyphonOutput?
+    private var activity: NSObjectProtocol?
+    private var timer: Timer?
+    private var started = false
+    private var presentedReal = 0
+    private var presentedMid = 0
+    private var lastLinkTicks = 0
+    private var lastTick = CACurrentMediaTime()
+    /// In full screen the cursor hides after 2 s without mouse movement (moving the mouse shows it again)
+    fileprivate var lastMouse = NSPoint(x: -1, y: -1)
+    fileprivate var lastMouseMove = CACurrentMediaTime()
+    fileprivate var cursorHidden = false
+    private var startTime = CACurrentMediaTime()
+    private var logHandle: FileHandle?
+    private var keyMonitor: Any?
+    private var options = LaunchOptions()
+
+    func makeView() -> NSView {
+        if renderer == nil { renderer = Renderer() }
+        guard let renderer else {
+            message = loc("Metal is not available", "Metal을 쓸 수 없습니다")
+            return NSView()
+        }
+        let v = MetalLayerView(renderer: renderer)
+        v.pipeline = pipeline
+        v.detailEnabled = detailEnabled
+        v.onPresent = { [weak self] f in
+            MainActor.assumeIsolated {
+                if f.kind == .mid { self?.presentedMid += 1 } else { self?.presentedReal += 1 }
+                self?.maybeSnapshot(f)
+            }
+        }
+        v.onWindow = { [weak self] in
+            MainActor.assumeIsolated { self?.applyLaunchFullscreen() }
+        }
+        view = v
+        return v
+    }
+
+    private var launchFullscreenDone = false
+
+    /// --fullscreen: go full screen once, after the window exists. start() can run before the window does, so this is
+    /// called both when the window appears and at the end of start(), and acts once both are ready.
+    private func applyLaunchFullscreen() {
+        guard options.fullscreen, !launchFullscreenDone, let w = view?.window else { return }
+        launchFullscreenDone = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            if !w.styleMask.contains(.fullScreen) { w.toggleFullScreen(nil) }
+        }
+    }
+
+    private var snapshotsTaken: Set<String> = []
+
+    private func maybeSnapshot(_ f: OutFrame) {
+        guard let prefix = options.snapshot, let renderer,
+              CACurrentMediaTime() - startTime >= options.snapshotAt else { return }
+        func save(_ image: CGImage?, _ tag: String) {
+            guard let image, !snapshotsTaken.contains(tag) else { return }
+            snapshotsTaken.insert(tag)
+            let url = URL(fileURLWithPath: "\(prefix)_\(tag).png") as CFURL
+            guard let dest = CGImageDestinationCreateWithURL(url, UTType.png.identifier as CFString, 1, nil) else { return }
+            CGImageDestinationAddImage(dest, image, nil)
+            CGImageDestinationFinalize(dest)
+        }
+        if f.kind == .real, !snapshotsTaken.contains("real") {
+            save(renderer.snapshot(f, detail: false), "real")
+        } else if f.kind == .mid, !snapshotsTaken.contains("mid_detail") {
+            save(renderer.snapshot(f, detail: true), "mid_detail")
+            snapshotsTaken.remove("mid_plain")
+            save(renderer.snapshot(f, detail: false), "mid_plain")
+        }
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        options = LaunchOptions.parse(CommandLine.arguments)
+        if options.fgOff { fgEnabled = false }
+        if let m = options.midFix { midFixEnabled = m }
+        pipeline.midFixEnabled = midFixEnabled  // the remembered value (didSet does not run for the initial value)
+        if let h = options.maxHeight { maxInterpHeight = h }
+        if let b = options.interpBudgetMS { pipeline.interpBudget = max(0, b) / 1000 }
+        if options.syphonOff { syphonEnabled = false } else { updateSyphon() }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
+                                               queue: .main) { [weak self] _ in
+            // Take the Syphon server down on quit so OBS does not hold on to a server that is gone
+            MainActor.assumeIsolated { self?.syphon?.stop() }
+        }
+        if let url = options.log {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            logHandle = try? FileHandle(forWritingTo: url)
+        }
+        refreshDevices()
+        installKeys()
+        startTime = CACurrentMediaTime()
+        lastTick = startTime
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        if let file = options.file {
+            openFile(url: file, start: options.start, length: options.length)
+        } else if let dev = videoDevices.first(where: { $0.deviceType == .external }) {
+            selectedVideo = dev.uniqueID
+            selectedAudio = matchingAudio(for: dev)?.uniqueID ?? ""
+            startCapture()
+        } else {
+            message = loc("No capture card found. Press [O] to open a video file for testing.",
+                          "캡처보드가 없습니다. [O]로 영상 파일을 열어 시험할 수 있습니다.")
+            showPanel = true
+        }
+        applyLaunchFullscreen()  // if there is no window yet, this happens when it appears (onWindow)
+        if let size = options.windowSize {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.windows.first?.setContentSize(size) }
+        }
+        if options.minimize {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { NSApp.windows.first?.miniaturize(nil) }
+        }
+    }
+
+    /// Turns the Syphon output (to OBS) on and off. While it is on, App Nap and timer coalescing are disabled so frames
+    /// go out on time even when the window is covered or minimized.
+    private func updateSyphon() {
+        if syphonEnabled, syphon == nil {
+            guard let out = SyphonOutput(pipeline: pipeline) else {
+                message = loc("Could not start the Syphon output", "OBS로 내보내기(Syphon)를 시작하지 못했습니다")
+                syphonEnabled = false
+                return
+            }
+            out.detailEnabled = detailEnabled
+            syphon = out
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical],
+                                                              reason: "Tweencap Syphon output")
+        } else if !syphonEnabled, let out = syphon {
+            out.stop()
+            syphon = nil
+            if let a = activity {
+                ProcessInfo.processInfo.endActivity(a)
+                activity = nil
+            }
+        }
+    }
+
+    func refreshDevices() {
+        videoDevices = CaptureSource.videoDevices()
+        audioDevices = CaptureSource.audioDevices()
+    }
+
+    /// The audio device whose name matches the capture card (capture cards usually expose an audio device of the same
+    /// name)
+    func matchingAudio(for video: AVCaptureDevice) -> AVCaptureDevice? {
+        let key = video.localizedName.lowercased()
+        return audioDevices.first { a in
+            let n = a.localizedName.lowercased()
+            return n.contains(key) || key.contains(n)
+        }
+    }
+
+    func stopSource() {
+        source?.stop()
+        source = nil
+    }
+
+    func openFile(url: URL, start: Double = 0, length: Double? = nil) {
+        stopSource()
+        pipeline.reset()
+        let p = pipeline
+        let fs = FileSource(url: url, start: start, length: length,
+                            onFrame: { pb, t in p.submit(pb, time: t) },
+                            onError: { [weak self] text in
+                                DispatchQueue.main.async { self?.message = text }
+                            })
+        fs.begin()
+        source = fs
+        sourceName = url.lastPathComponent
+        selectedVideo = ""
+        message = ""
+    }
+
+    func openFilePanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url { openFile(url: url) }
+    }
+
+    func startCapture() {
+        guard let dev = videoDevices.first(where: { $0.uniqueID == selectedVideo }) else {
+            stopSource()
+            sourceName = loc("none", "없음")
+            return
+        }
+        let audio = audioDevices.first { $0.uniqueID == selectedAudio }
+        Task { @MainActor in
+            guard await AVCaptureDevice.requestAccess(for: .video) else {
+                message = loc("Camera access is needed (System Settings > Privacy & Security > Camera). macOS treats capture cards as cameras.",
+                              "카메라 권한이 필요합니다(시스템 설정 > 개인정보 보호 및 보안 > 카메라). 맥은 캡처보드를 카메라로 봅니다.")
+                showPanel = true
+                return
+            }
+            if audio != nil { _ = await AVCaptureDevice.requestAccess(for: .audio) }
+            stopSource()
+            pipeline.reset()
+            do {
+                let p = pipeline
+                let format = CaptureSource.bestFormat(dev)
+                let cs = try CaptureSource(device: dev, format: format, audio: audio) { pb, t in p.submit(pb, time: t) }
+                cs.begin()
+                source = cs
+                sourceName = dev.localizedName + (format.map { " (\(CaptureSource.describe($0)))" } ?? "")
+                message = ""
+            } catch {
+                message = loc("Could not start capture: \(error)", "캡처 시작 실패: \(error)")
+            }
+        }
+    }
+
+    func toggleFullScreen() {
+        (NSApp.keyWindow ?? NSApp.windows.first)?.toggleFullScreen(nil)
+    }
+
+    private func installKeys() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self else { return event }
+                if event.modifierFlags.contains(.command) { return event }
+                switch event.charactersIgnoringModifiers?.lowercased() {
+                case " ": self.fgEnabled.toggle()
+                case "d": self.detailEnabled.toggle()
+                case "f": self.toggleFullScreen()
+                case "m": self.midFixEnabled.toggle()
+                case "h": self.showPanel.toggle()
+                case "i": self.showStats.toggle()
+                case "p": self.showFps.toggle()
+                case "o": self.openFilePanel()
+                case "s": self.syphonEnabled.toggle()
+                default: return event
+                }
+                return nil
+            }
+        }
+    }
+
+    private func tick() {
+        let now = CACurrentMediaTime()
+        hideIdleCursor(now)
+        let dt = max(now - lastTick, 0.001)
+        lastTick = now
+        let s = pipeline.snapshot()
+        let inHz = Double(s.input) / dt
+        let uniq = Double(s.unique) / dt
+        let outReal = Double(presentedReal) / dt
+        let outMid = Double(presentedMid) / dt
+        presentedReal = 0
+        presentedMid = 0
+        let ticks = view?.linkTicks ?? 0
+        let vsyncHz = Double(ticks - lastLinkTicks) / dt
+        lastLinkTicks = ticks
+        let occluded = !(view?.window?.occlusionState.contains(.visible) ?? false)
+        let sy = syphon?.snapshot()
+        let syFps = Double(sy?.published ?? 0) / dt
+        func f1(_ v: Double) -> String { String(format: "%.1f", v) }
+        func ms(_ v: Double) -> String { String(format: "%.1fms", v * 1000) }
+        let off = loc("off", "꺼짐")
+        var syText = off
+        if let out = syphon, let sy {
+            syText = "Syphon \(out.width)x\(out.height) · " + (sy.hasClients
+                ? loc("sending \(f1(syFps)) fps (OBS connected)", "\(f1(syFps))fps 보냄(OBS 연결됨)")
+                : loc("no receiver", "받는 곳 없음"))
+        }
+        let errors = s.interpErrors > 0 ? loc(" · skipped errors \(s.interpErrors)", " · 넘긴 오류 \(s.interpErrors)") : ""
+        let fixes = midFixEnabled ? loc("scene cuts \(s.fixCuts) · subtitles \(s.fixSubs)", "장면 전환 \(s.fixCuts) · 자막 \(s.fixSubs)") : off
+        if L10n.korean {
+            statsText = """
+            입력  \(sourceName) · \(s.sourceSize) · \(f1(inHz))Hz · 고유 \(f1(uniq))fps
+            보간  \(fgEnabled ? s.interpSize : off) · \(ms(s.interpP50)) (95% \(ms(s.interpP95))) · 지연 \(ms(s.delay))\(errors)
+            화면  \(f1(outReal + outMid))fps (진짜 \(f1(outReal)) + 사이 \(f1(outMid))) · 늦은 사이 \(s.lateMids) · 버림 \(s.drops)
+            고침  \(fixes)
+            OBS  \(syText)
+            \(s.status.isEmpty ? " " : s.status)
+            [스페이스] 보간 · [D] 선명 합성 · [M] 사이 고침 · [S] OBS 내보내기 · [F] 전체 화면 · [H] 설정 · [I] 정보 · [P] fps · [O] 파일
+            """
+        } else {
+            statsText = """
+            Input   \(sourceName) · \(s.sourceSize) · \(f1(inHz)) Hz · unique \(f1(uniq)) fps
+            Interp  \(fgEnabled ? s.interpSize : off) · \(ms(s.interpP50)) (p95 \(ms(s.interpP95))) · delay \(ms(s.delay))\(errors)
+            Window  \(f1(outReal + outMid)) fps (real \(f1(outReal)) + in-between \(f1(outMid))) · late \(s.lateMids) · dropped \(s.drops)
+            Repair  \(fixes)
+            OBS     \(syText)
+            \(s.status.isEmpty ? " " : s.status)
+            [Space] interpolation · [D] detail · [M] repair · [S] OBS output · [F] full screen · [H] settings · [I] info · [P] fps · [O] file
+            """
+        }
+        let shown = (sy?.hasClients ?? false) ? syFps : outReal + outMid
+        fpsText = String(format: "%.0ffps", shown)
+        fpsLevel = shown >= 57.5 ? 2 : (shown >= 45 ? 1 : 0)
+        if let h = logHandle {
+            let row: [String: Any] = [
+                "t": now - startTime, "fg": fgEnabled, "detail": detailEnabled,
+                "input_hz": inHz, "unique_fps": uniq, "out_fps": outReal + outMid,
+                "out_real": outReal, "out_mid": outMid,
+                "interp_p50_ms": s.interpP50 * 1000, "interp_p95_ms": s.interpP95 * 1000,
+                "delay_ms": s.delay * 1000, "late_mids": s.lateMids, "drops": s.drops,
+                "source_size": s.sourceSize, "interp_size": s.interpSize, "size_choice": s.sizeChoice,
+                "status": s.status, "vsync_hz": vsyncHz, "occluded": occluded,
+                "syphon": syphon != nil, "syphon_fps": syFps, "syphon_clients": sy?.hasClients ?? false,
+                "interp_errors": s.interpErrors, "mach_ports": machPortCount(),
+                "midfix": midFixEnabled, "fix_cut": s.fixCuts, "fix_sub": s.fixSubs,
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) {
+                h.write(data)
+                h.write("\n".data(using: .utf8)!)
+            }
+        }
+        if let q = options.autoquit, now - startTime >= q {
+            try? logHandle?.close()
+            NSApp.terminate(nil)
+        }
+    }
+}
+
+extension AppModel {
+    /// Called from tick (every 0.5 s). Hides the cursor only while the app is active and the window is full screen
+    func hideIdleCursor(_ now: Double) {
+        let mouse = NSEvent.mouseLocation
+        if mouse != lastMouse {
+            lastMouse = mouse
+            lastMouseMove = now
+            cursorHidden = false
+            return
+        }
+        let fullscreen = view?.window?.styleMask.contains(.fullScreen) ?? false
+        if fullscreen && NSApp.isActive && !cursorHidden && now - lastMouseMove >= 2.0 {
+            NSCursor.setHiddenUntilMouseMoves(true)
+            cursorHidden = true
+        }
+    }
+}
+
+struct ContentView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            MetalViewRepresentable(model: model)
+                .ignoresSafeArea()
+            if model.showStats {
+                Text(model.statsText)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .padding(8)
+                    .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 6))
+                    .padding(10)
+                    // bottom right, where it covers the least of a typical game HUD
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .allowsHitTesting(false)
+            }
+            if model.showFps && !model.showPanel {
+                // Drawn in the window only (not part of the Syphon picture sent to OBS)
+                Text(model.fpsText)
+                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(model.fpsLevel == 2 ? Color.green : (model.fpsLevel == 1 ? Color.yellow : Color.red))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 4))
+                    .padding(6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .allowsHitTesting(false)
+            }
+            if model.showPanel {
+                ControlPanel()
+                    .padding(10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
+        }
+        .background(Color.black)
+    }
+}
+
+struct ControlPanel: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(loc("Settings", "설정")).font(.headline)
+            Picker(loc("Capture", "캡처"), selection: $model.selectedVideo) {
+                Text(loc("None", "없음")).tag("")
+                ForEach(model.videoDevices, id: \.uniqueID) { d in Text(d.localizedName).tag(d.uniqueID) }
+            }
+            .onChange(of: model.selectedVideo) { _, newValue in
+                if !newValue.isEmpty { model.startCapture() }
+            }
+            Picker(loc("Audio", "소리"), selection: $model.selectedAudio) {
+                Text(loc("Do not play", "내보내지 않음")).tag("")
+                ForEach(model.audioDevices, id: \.uniqueID) { d in Text(d.localizedName).tag(d.uniqueID) }
+            }
+            .onChange(of: model.selectedAudio) { _, _ in
+                if !model.selectedVideo.isEmpty { model.startCapture() }
+            }
+            HStack {
+                Button(loc("Open Video File…", "영상 파일 열기…")) { model.openFilePanel() }
+                Button(loc("Refresh Devices", "장치 새로 고침")) { model.refreshDevices() }
+            }
+            Divider()
+            Toggle(loc("Make 60 fps with interpolation", "보간으로 60fps 만들기"), isOn: $model.fgEnabled)
+            Toggle(loc("Detail composite (static areas at source resolution)", "선명 합성(멈춘 곳은 원래 해상도)"),
+                   isOn: $model.detailEnabled)
+            Toggle(loc("Repair in-between frames (scene cuts, subtitle artifacts)", "사이 프레임 고침(장면 전환·자막 잔상)"),
+                   isOn: $model.midFixEnabled)
+            Toggle(loc("Send to OBS (Syphon 1920x1080, independent of window size)",
+                       "OBS로 내보내기(Syphon 1920x1080, 창 크기와 상관없음)"), isOn: $model.syphonEnabled)
+            Picker(loc("Max interpolation size", "보간 해상도 상한"), selection: $model.maxInterpHeight) {
+                Text("1080p").tag(1080)
+                Text("900p").tag(900)
+                Text("720p").tag(720)
+                Text("540p").tag(540)
+            }
+            if !model.message.isEmpty {
+                Text(model.message).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            Text(loc("Turn off HDCP and HDR on the console, and set the capture card to 60 Hz.",
+                     "콘솔 설정에서 HDCP와 HDR을 끄고, 캡처보드는 60Hz로 둡니다."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(width: 330)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+    }
+}
