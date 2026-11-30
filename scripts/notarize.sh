@@ -18,7 +18,8 @@ APP="$ROOT/build/$NAME.app"
 [ -d "$APP" ] || { echo "FATAL: $APP not found — run scripts/build-app.sh first" >&2; exit 1; }
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
-SIGNER="$(codesign -dvv "$APP" 2>&1 | awk -F= '/^Authority=/ {print $2; exit}')"
+# Read all of codesign's output (an early-exiting awk would make codesign die of SIGPIPE under pipefail)
+SIGNER="$(codesign -dvv "$APP" 2>&1 | awk -F= '/^Authority=/ && !found {print $2; found=1}')"
 case "$SIGNER" in
   "Developer ID Application"*) ;;
   *) echo "FATAL: $APP is signed by '$SIGNER', not a Developer ID Application certificate" >&2; exit 1 ;;

@@ -107,7 +107,8 @@ plutil -lint "$ENT" >/dev/null
 codesign --force --options runtime $TIMESTAMP --sign "$SIGN_ID" "$APP/Contents/Frameworks/Syphon.framework"
 codesign --force --options runtime $TIMESTAMP --entitlements "$ENT" --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$APP"
 codesign --verify --strict --deep "$APP"
-codesign -d --entitlements - "$APP" 2>&1 | grep -q 'com.apple.security.device.camera' \
+SIGNED_ENT="$(codesign -d --entitlements - "$APP" 2>&1)"
+grep -q 'com.apple.security.device.camera' <<<"$SIGNED_ENT" \
   || { echo "FATAL: camera entitlement missing from the signature" >&2; exit 1; }
 
 echo "OK  $APP (version $VERSION, signed with: $SIGN_ID)"
