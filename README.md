@@ -9,7 +9,8 @@ through Syphon, so you can stream or record it.
 
 - Only the picture gets smoother. The game still runs and responds at 30 fps.
 - Each in-between frame needs the next real frame, so the picture appears later than without Tweencap
-  (on the test machines, roughly 40 to 100 ms in total). It is not meant for fast competitive games.
+  (on the test iMac, about 100 to 140 ms from the capture card's timestamp to the screen). It is not meant for fast
+  competitive games.
 - Built for 30 fps games sent over a 60 Hz signal (for example many PS5 games). Repeated frames are detected and
   dropped before interpolation.
 
@@ -127,7 +128,7 @@ Tweencap은 30fps로 도는 콘솔 게임을 맥에서 60fps로 보여 주는 �
 창에 보여 줍니다. 60fps 화면을 Syphon으로 OBS에 보내 방송·녹화에도 쓸 수 있습니다.
 
 - 화면만 부드러워집니다. 게임은 그대로 30fps로 돌고 조작 반응도 30fps입니다.
-- 사이 프레임을 만들려면 다음 프레임을 기다려야 해서 화면이 늦게 보입니다(시험한 맥에서 모두 합쳐 약 40에서 100ms).
+- 사이 프레임을 만들려면 다음 프레임을 기다려야 해서 화면이 늦게 보입니다(시험한 아이맥에서 캡처보드 시각부터 화면까지 약 100에서 140ms).
   빠른 대전 게임에는 맞지 않습니다.
 - 60Hz 신호로 나오는 30fps 게임(PS5의 많은 게임)에 맞췄습니다. 같은 그림이 두 번 오는 프레임은 보간 전에 걸러 냅니다.
 
