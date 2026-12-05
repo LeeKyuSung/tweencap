@@ -1,8 +1,20 @@
 .build/
 build/
 .swiftpm/
+xcuserdata/
 *.mov
 *.mp4
 *.webm
 *.jsonl
+*.log
+*.dmg
+*.zip
 .DS_Store
+
+# Signing material and secrets
+*.p8
+*.p12
+*.pem
+*.cer
+*.mobileprovision
+.env
