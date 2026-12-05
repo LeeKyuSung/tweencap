@@ -14,6 +14,15 @@ through Syphon, so you can stream or record it.
 - Built for 30 fps games sent over a 60 Hz signal (for example many PS5 games). Repeated frames are detected and
   dropped before interpolation.
 
+## Download
+
+1. Download the DMG from the [latest release](https://github.com/LeeKyuSung/tweencap/releases/latest).
+2. Open it and drag Tweencap to Applications.
+3. On first launch macOS asks whether to open an app downloaded from the internet. This is normal; Tweencap is
+   signed and notarized by Apple.
+4. To update, download the new DMG and replace the app in Applications. To hear about new versions, choose
+   **Watch → Custom → Releases** at the top of this page.
+
 ## Requirements
 
 - A Mac with Apple silicon and macOS 26 or later
@@ -24,9 +33,9 @@ through Syphon, so you can stream or record it.
 
 1. Connect the capture card and open Tweencap. The first capture card found starts automatically.
    macOS asks for camera access (capture cards are cameras to macOS) and microphone access (to play the card's audio).
+   The window stays black for a few seconds at start while Tweencap times the interpolation sizes.
 2. Press `H` for settings: capture device, audio device, maximum interpolation size, and the options below.
-3. To use it in OBS, add a **Syphon Client** source and choose the server **Tweencap**. The Syphon picture is always
-   1920x1080 at 60 fps, independent of the window size, so the window can stay small or hidden.
+3. To use it in OBS, see [OBS](#obs) below.
 
 | Key | Action |
 |---|---|
@@ -39,6 +48,32 @@ through Syphon, so you can stream or record it.
 | `I` | Stats overlay |
 | `P` | fps counter |
 | `O` or `⌘O` | Open a video file instead of a capture card (for testing) |
+
+### OBS
+
+1. Add a **Syphon Client** source and choose the server **Tweencap**. The Syphon picture is always 1920x1080 at
+   60 fps, independent of the window size, so the window can stay small or hidden.
+2. In OBS, set **Settings → Video → Common FPS Values** to **60**. Many OBS profiles use 30. Tweencap's stats still
+   say "sending 60.0 fps" in that case, because they count what Tweencap sends, not what OBS records.
+
+### Audio
+
+Syphon carries only the picture. Tweencap plays the capture card's audio on the Mac right away, so the sound runs
+ahead of the picture by the interpolation delay.
+
+For streaming or recording, add the capture card's audio to OBS as an **Audio Input Capture** source and set its
+**Sync Offset** (Advanced Audio Properties). Start with the delay shown in Tweencap's stats overlay (`I`) and adjust
+by ear. If OBS also records the Mac's desktop audio, set Tweencap's audio to **Do not play** in settings so the sound
+is not recorded twice.
+
+### No picture?
+
+- Turn HDCP off on the console. On a PS5: **Settings → System → HDMI → Enable HDCP**.
+- Check the capture card in QuickTime Player: **File → New Movie Recording**, then choose the card in the menu next
+  to the record button. If there is no picture there either, the problem is in the cable, the card or the console
+  settings, not in Tweencap.
+- Check camera access in **System Settings → Privacy & Security → Camera**, then reopen Tweencap.
+- If the colors look washed out or grey, HDR is on. Turn HDR off on the console.
 
 ### Interpolation size
 
@@ -81,13 +116,17 @@ Other Macs and capture cards may work but have not been tried.
 
 ## Build from source
 
-Needs Xcode 26 (Swift 6.2) and the Metal Toolchain, which Syphon's shaders need (one-time download):
+Needs Xcode 26 or later (Swift 6.2) and the Metal Toolchain, which Syphon's shaders need:
 
 ```bash
 xcodebuild -downloadComponent MetalToolchain
 scripts/build-app.sh            # builds Syphon from a pinned revision, then build/Tweencap.app
 open build/Tweencap.app
 ```
+
+- The Metal Toolchain belongs to one Xcode version. Download it again after updating Xcode; if the Syphon build stops
+  within seconds, this is the usual cause.
+- The first build downloads the Syphon source from GitHub.
 
 `build-app.sh` signs with a Developer ID Application certificate if one is in your keychain, otherwise with an
 Apple Development certificate, otherwise ad-hoc (ad-hoc builds lose camera permission on every rebuild).
@@ -103,6 +142,11 @@ Layout:
 | `Sources/FGObjC` | Catches Objective-C exceptions thrown inside VideoToolbox so the app keeps running |
 | `scripts` | Build, Syphon build, notarization |
 
+## Privacy
+
+Tweencap does not collect or send any data. It has no network code. The picture goes only to its window and, when
+the Syphon output is on, to apps on the same Mac.
+
 ## Support
 
 Tweencap is provided as is, without warranty and without a promise of support. Bug reports are welcome as GitHub
@@ -110,14 +154,16 @@ issues; please include your Mac model, macOS version and capture card.
 
 Pull requests are not accepted for now. Please open an issue instead (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
-If Tweencap is useful to you, you can support it on [Ko-fi](https://ko-fi.com/tweencap).
+If Tweencap is useful to you, you can support it on [GitHub Sponsors](https://github.com/sponsors/LeeKyuSung) or
+[Ko-fi](https://ko-fi.com/tweencap).
 
 ## License
 
 Copyright © 2026 Kyusung Lee. Tweencap is licensed under the GNU General Public License v3.0 (see [LICENSE](LICENSE)).
 It includes the Syphon framework under a BSD license (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
-PlayStation and PS5 are trademarks of Sony Interactive Entertainment. Tweencap is not affiliated with Sony or Apple.
+PlayStation and PS5 are trademarks of Sony Interactive Entertainment. Other product names are trademarks of their
+owners. Tweencap is not affiliated with Sony, Apple or the OBS Project.
 
 ---
 
@@ -132,6 +178,14 @@ Tweencap은 30fps로 도는 콘솔 게임을 맥에서 60fps로 보여 주는 �
   빠른 대전 게임에는 맞지 않습니다.
 - 60Hz 신호로 나오는 30fps 게임(PS5의 많은 게임)에 맞췄습니다. 같은 그림이 두 번 오는 프레임은 보간 전에 걸러 냅니다.
 
+### 내려받기
+
+1. [최신 릴리스](https://github.com/LeeKyuSung/tweencap/releases/latest)에서 DMG를 받습니다.
+2. DMG를 열고 Tweencap을 응용 프로그램 폴더로 끌어 옮깁니다.
+3. 처음 열 때 인터넷에서 받은 앱을 열지 묻는 창이 뜹니다. 정상입니다. 애플 서명과 공증을 거친 앱입니다.
+4. 새 판은 새 DMG를 받아 응용 프로그램 폴더의 앱을 바꿔 넣습니다. 새 판 알림을 받으려면 이 페이지 위쪽에서
+   **Watch → Custom → Releases**를 고릅니다.
+
 ### 필요한 것
 
 - 애플 실리콘 맥, macOS 26 이상
@@ -142,12 +196,37 @@ Tweencap은 30fps로 도는 콘솔 게임을 맥에서 60fps로 보여 주는 �
 
 1. 캡처보드를 연결하고 Tweencap을 엽니다. 처음 찾은 캡처보드로 바로 시작합니다.
    카메라 권한(맥은 캡처보드를 카메라로 봄)과 마이크 권한(캡처보드 소리 재생)을 묻습니다.
+   시작할 때 보간 크기를 재느라 몇 초 동안 창이 검게 보입니다.
 2. `H`를 누르면 설정이 열립니다: 캡처 장치, 소리 장치, 보간 해상도 상한, 아래 기능들.
-3. OBS에서는 **Syphon 클라이언트** 소스를 추가하고 서버 **Tweencap**을 고릅니다. Syphon 화면은 창 크기와 상관없이
-   늘 1920x1080 60fps라서 창은 작게 두거나 가려도 됩니다.
+3. OBS에서 쓰는 법은 아래 OBS 절에 있습니다.
 
 키: `스페이스` 보간 · `D` 선명 합성 · `M` 사이 프레임 고침(장면 전환·자막 번짐, CPU를 더 쓰고 지연이 조금 늘어남) ·
 `S` OBS 내보내기 · `F` 전체 화면 · `H` 설정 · `I` 정보 · `P` fps · `O`(`⌘O`) 영상 파일 열기(시험용)
+
+### OBS
+
+1. **Syphon 클라이언트** 소스를 추가하고 서버 **Tweencap**을 고릅니다. Syphon 화면은 창 크기와 상관없이
+   늘 1920x1080 60fps라서 창은 작게 두거나 가려도 됩니다.
+2. OBS **설정 → 비디오 → 일반 FPS 값**을 **60**으로 바꿉니다. 30으로 된 OBS가 많습니다. 이때도 Tweencap 정보 화면에는
+   "60.0fps 보냄"으로 나옵니다. Tweencap이 보내는 수를 세기 때문이고, OBS가 녹화하는 수는 아닙니다.
+
+### 소리
+
+Syphon은 그림만 보냅니다. Tweencap은 캡처보드 소리를 맥에서 바로 재생하므로 소리가 화면보다 보간 지연만큼 앞섭니다.
+
+방송·녹화에는 캡처보드 소리를 OBS에 **오디오 입력 캡쳐** 소스로 넣고 **싱크 오프셋**(고급 오디오 속성)을 맞춥니다.
+시작값은 Tweencap 정보 화면(`I`)의 지연이고, 귀로 들으며 맞춥니다. OBS가 맥의 데스크톱 소리도 녹음한다면
+Tweencap 설정의 소리에서 맨 위 항목(재생하지 않음)을 골라 소리가 두 번 들어가지 않게 합니다.
+
+### 화면이 안 나올 때
+
+- 콘솔에서 HDCP를 끕니다. PS5는 **설정 → 시스템 → HDMI → HDCP 활성화**입니다.
+- QuickTime Player로 캡처보드를 확인합니다. **파일 → 새로운 동영상 녹화**에서 녹화 버튼 옆 메뉴로 캡처보드를 고릅니다.
+  여기서도 화면이 안 나오면 Tweencap이 아니라 케이블, 캡처보드, 콘솔 설정 문제입니다.
+- **시스템 설정 → 개인정보 보호 및 보안 → 카메라**에서 Tweencap이 켜져 있는지 보고 Tweencap을 다시 엽니다.
+- 색이 허옇게 뜨거나 회색으로 보이면 HDR이 켜진 것입니다. 콘솔에서 HDR을 끕니다.
+
+### 보간 크기
 
 보간 크기는 시작할 때 고릅니다. 이 맥이 한 장을 25ms 안에 보간할 수 있는 가장 큰 크기(1080p까지)입니다.
 되는 크기라도 너무 느린 맥이 있어서(macOS 27의 M1 Pro는 1080p를 받지만 한 장에 약 93ms) 크기마다 시간을 재 봅니다.
@@ -160,12 +239,24 @@ Tweencap은 30fps로 도는 콘솔 게임을 맥에서 60fps로 보여 주는 �
 
 ### 소스에서 빌드
 
-Xcode 26과 Metal Toolchain이 필요합니다(`xcodebuild -downloadComponent MetalToolchain`, 한 번만).
+Xcode 26 이상과 Metal Toolchain이 필요합니다(`xcodebuild -downloadComponent MetalToolchain`).
 `scripts/build-app.sh`로 `build/Tweencap.app`을 만듭니다.
+
+- Metal Toolchain은 Xcode 판마다 따로입니다. Xcode를 올린 뒤에는 다시 받습니다. Syphon 빌드가 몇 초 만에 멈추면 대개 이 때문입니다.
+- 첫 빌드 때 Syphon 소스를 GitHub에서 받습니다.
+- 서명 방식, 공증, 폴더 구성은 위 영어 절에 있습니다.
+
+### 개인정보
+
+Tweencap은 어떤 데이터도 모으거나 보내지 않습니다. 네트워크 코드가 없습니다. 화면은 Tweencap 창과,
+Syphon 출력을 켰을 때 같은 맥의 앱으로만 갑니다.
 
 ### 지원과 라이선스
 
 있는 그대로 제공하며 보증이나 지원 약속은 없습니다. 버그는 GitHub 이슈로 알려 주세요(맥 모델, macOS 판, 캡처보드).
-코드 기여(풀 리퀘스트)는 당분간 받지 않습니다. 고칠 점은 이슈로 알려 주세요.
-후원은 [Ko-fi](https://ko-fi.com/tweencap)에서 받습니다.
+코드 기여(풀 리퀘스트)는 당분간 받지 않습니다. 고칠 점은 이슈로 알려 주세요([CONTRIBUTING.md](CONTRIBUTING.md)).
+후원은 [GitHub Sponsors](https://github.com/sponsors/LeeKyuSung)와 [Ko-fi](https://ko-fi.com/tweencap)에서 받습니다.
 라이선스는 GNU GPL v3.0이고, Syphon 프레임워크(BSD 라이선스)가 들어 있습니다.
+
+PlayStation과 PS5는 Sony Interactive Entertainment의 상표입니다. 그 밖의 제품 이름은 각 소유자의 상표입니다.
+Tweencap은 Sony, Apple, OBS 프로젝트와 관계가 없습니다.
