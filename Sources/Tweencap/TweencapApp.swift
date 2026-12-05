@@ -34,6 +34,10 @@ struct TweencapApp: App {
             CommandGroup(replacing: .appInfo) {
                 Button(loc("About Tweencap", "Tweencap 정보")) { About.show() }
             }
+            CommandGroup(replacing: .help) {
+                Button(loc("Tweencap on GitHub", "GitHub의 Tweencap")) { NSWorkspace.shared.open(About.repository) }
+                Button(loc("New Versions", "새 판 받기")) { NSWorkspace.shared.open(About.releases) }
+            }
             CommandGroup(replacing: .appSettings) {
                 Button(loc("Settings…", "설정…")) { model.showPanel = true }
                     .keyboardShortcut(",")
