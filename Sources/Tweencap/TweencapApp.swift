@@ -182,6 +182,13 @@ final class AppModel: ObservableObject {
     private var logHandle: FileHandle?
     private var keyMonitor: Any?
     private var options = LaunchOptions()
+    /// The capture device that is running (uniqueID), and the one to start as soon as it is connected (after it was
+    /// unplugged, or when the remembered device was not connected at launch)
+    private var capturingID: String?
+    private var waitingForID: String?
+    /// Counts capture start requests; only the newest one goes ahead (the settings pickers and a reconnect can both ask)
+    private var captureRequest = 0
+    private var deviceObservers: [NSObjectProtocol] = []
 
     func makeView() -> NSView {
         if renderer == nil { renderer = Renderer() }
@@ -259,6 +266,7 @@ final class AppModel: ObservableObject {
             logHandle = try? FileHandle(forWritingTo: url)
         }
         refreshDevices()
+        observeDevices()
         installKeys()
         startTime = CACurrentMediaTime()
         lastTick = startTime
@@ -318,10 +326,19 @@ final class AppModel: ObservableObject {
     /// open instead, because the first one can be a USB webcam (its microphone then plays through the speakers and
     /// echoes) rather than the capture card.
     private func chooseCaptureAtLaunch() {
-        if let id = UserDefaults.standard.string(forKey: SavedCapture.video),
-           let dev = videoDevices.first(where: { $0.uniqueID == id }) {
-            select(dev)
-            startCapture()
+        let saved = UserDefaults.standard
+        if let id = saved.string(forKey: SavedCapture.video) {
+            if let dev = videoDevices.first(where: { $0.uniqueID == id }) {
+                select(dev)
+                startCapture()
+            } else {
+                // Wait for the remembered device rather than starting whatever else is connected
+                waitingForID = id
+                let name = saved.string(forKey: SavedCapture.videoName) ?? loc("The capture card", "캡처보드")
+                message = loc("\(name) is not connected. Capture starts when it is connected, or choose another device here.",
+                              "\(name) 장치가 연결돼 있지 않습니다. 연결하면 받기 시작합니다. 다른 장치는 여기서 고를 수 있습니다.")
+                showPanel = true
+            }
             return
         }
         let external = videoDevices.filter { $0.deviceType == .external }
@@ -351,6 +368,55 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Unplugging the running capture device stops capture with a notice; plugging the same device in again restarts it.
+    private func observeDevices() {
+        let nc = NotificationCenter.default
+        deviceObservers = [
+            nc.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main) { [weak self] n in
+                guard let dev = n.object as? AVCaptureDevice else { return }
+                let (id, name) = (dev.uniqueID, dev.localizedName)
+                MainActor.assumeIsolated { self?.deviceDisconnected(id: id, name: name) }
+            },
+            nc.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { [weak self] n in
+                guard let dev = n.object as? AVCaptureDevice else { return }
+                let id = dev.uniqueID
+                MainActor.assumeIsolated { self?.deviceConnected(id: id) }
+            },
+        ]
+    }
+
+    private func deviceDisconnected(id: String, name: String) {
+        refreshDevices()
+        guard id == capturingID else { return }
+        stopSource()
+        waitingForID = id
+        selectedVideo = ""
+        message = loc("\(name) was disconnected. Capture starts again when it is connected.",
+                      "\(name) 연결이 끊겼습니다. 다시 연결하면 이어서 받습니다.")
+        showPanel = true
+    }
+
+    private func deviceConnected(id: String) {
+        refreshDevices()
+        guard id == waitingForID else { return }
+        // A capture card appears as a video device and an audio device, one after the other. Wait a moment so its
+        // audio device is in the list before starting.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.waitingForID == id else { return }
+                self.refreshDevices()
+                guard let dev = self.videoDevices.first(where: { $0.uniqueID == id }) else { return }
+                self.select(dev)
+                self.startCapture()
+            }
+        }
+    }
+
+    private func captureFailed(_ text: String) {
+        message = loc("Capture stopped: \(text)", "캡처가 멈췄습니다: \(text)")
+        showPanel = true
+    }
+
     /// The audio device whose name matches the capture card (capture cards usually expose an audio device of the same
     /// name)
     func matchingAudio(for video: AVCaptureDevice) -> AVCaptureDevice? {
@@ -364,10 +430,12 @@ final class AppModel: ObservableObject {
     func stopSource() {
         source?.stop()
         source = nil
+        capturingID = nil
     }
 
     func openFile(url: URL, start: Double = 0, length: Double? = nil) {
         stopSource()
+        waitingForID = nil
         pipeline.reset()
         let p = pipeline
         let fs = FileSource(url: url, start: start, length: length,
@@ -396,6 +464,9 @@ final class AppModel: ObservableObject {
             return
         }
         let audio = audioDevices.first { $0.uniqueID == selectedAudio }
+        let onError: (String) -> Void = { [weak self] text in MainActor.assumeIsolated { self?.captureFailed(text) } }
+        captureRequest += 1
+        let request = captureRequest
         Task { @MainActor in
             guard await AVCaptureDevice.requestAccess(for: .video) else {
                 message = loc("Camera access is needed (System Settings > Privacy & Security > Camera). macOS treats capture cards as cameras.",
@@ -404,14 +475,18 @@ final class AppModel: ObservableObject {
                 return
             }
             if audio != nil { _ = await AVCaptureDevice.requestAccess(for: .audio) }
+            guard request == captureRequest else { return }  // a newer request replaces this one
             stopSource()
             pipeline.reset()
             do {
                 let p = pipeline
                 let format = CaptureSource.bestFormat(dev)
-                let cs = try CaptureSource(device: dev, format: format, audio: audio) { pb, t in p.submit(pb, time: t) }
+                let cs = try CaptureSource(device: dev, format: format, audio: audio,
+                                           onFrame: { pb, t in p.submit(pb, time: t) }, onError: onError)
                 cs.begin()
                 source = cs
+                capturingID = dev.uniqueID
+                waitingForID = nil
                 sourceName = dev.localizedName + (format.map { " (\(CaptureSource.describe($0)))" } ?? "")
                 message = ""
                 let saved = UserDefaults.standard

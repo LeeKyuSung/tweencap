@@ -88,6 +88,7 @@ final class CaptureSource: NSObject, FrameSource, AVCaptureVideoDataOutputSample
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "tweencap.capture", qos: .userInteractive)
     private let onFrame: (CVPixelBuffer, Double) -> Void
+    private var errorObserver: NSObjectProtocol?
 
     static func videoDevices() -> [AVCaptureDevice] {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.external, .builtInWideAngleCamera, .continuityCamera],
@@ -119,8 +120,9 @@ final class CaptureSource: NSObject, FrameSource, AVCaptureVideoDataOutputSample
         return String(format: "%dx%d %.0fHz %@", d.width, d.height, fps, sub)
     }
 
+    /// `onError` is called on the main thread when the session stops with a runtime error.
     init(device: AVCaptureDevice, format: AVCaptureDevice.Format?, audio: AVCaptureDevice?,
-         onFrame: @escaping (CVPixelBuffer, Double) -> Void) throws {
+         onFrame: @escaping (CVPixelBuffer, Double) -> Void, onError: @escaping (String) -> Void) throws {
         self.onFrame = onFrame
         name = device.localizedName
         super.init()
@@ -153,6 +155,11 @@ final class CaptureSource: NSObject, FrameSource, AVCaptureVideoDataOutputSample
             if session.canAddOutput(preview) { session.addOutput(preview) }
         }
         session.commitConfiguration()
+        errorObserver = NotificationCenter.default.addObserver(forName: AVCaptureSession.runtimeErrorNotification,
+                                                               object: session, queue: .main) { n in
+            let error = n.userInfo?[AVCaptureSessionErrorKey] as? Error
+            onError(error?.localizedDescription ?? "unknown error")
+        }
     }
 
     func begin() {
@@ -161,6 +168,10 @@ final class CaptureSource: NSObject, FrameSource, AVCaptureVideoDataOutputSample
     }
 
     func stop() {
+        if let o = errorObserver {
+            NotificationCenter.default.removeObserver(o)
+            errorObserver = nil
+        }
         let s = session
         queue.async { s.stopRunning() }
     }
