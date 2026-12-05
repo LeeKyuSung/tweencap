@@ -6,7 +6,8 @@
 #   scripts/notarize.sh [PROFILE]        # PROFILE: notarytool keychain profile (default: $NOTARY_PROFILE or "tweencap-notary")
 #
 # It only releases what is committed: the working tree must be clean, the app must have been built from HEAD, and
-# the version's tag must not exist on the remote yet. Each notarization waits at most $NOTARY_TIMEOUT (default 30m).
+# the version's tag must not exist on the remote yet. Each upload gets $NOTARY_SUBMIT_LIMIT seconds (default 300) and
+# is tried twice; Apple's result is then awaited for at most $NOTARY_TIMEOUT (default 30m).
 #
 # Store the credentials once (App Store Connect API key or Apple ID + app-specific password), for example:
 #   xcrun notarytool store-credentials tweencap-notary --key AuthKey_XXXXXXXXXX.p8 --key-id XXXXXXXXXX --issuer <issuer-uuid>
@@ -18,6 +19,8 @@ cd "$ROOT"
 NAME="Tweencap"
 PROFILE="${1:-${NOTARY_PROFILE:-tweencap-notary}}"
 NOTARY_TIMEOUT="${NOTARY_TIMEOUT:-30m}"
+SUBMIT_LIMIT="${NOTARY_SUBMIT_LIMIT:-300}"
+NOTARYTOOL="$(xcrun -f notarytool)"   # the tool itself, so the upload time limit ends it and not just xcrun
 APP="$ROOT/build/$NAME.app"
 [ -d "$APP" ] || { echo "FATAL: $APP not found — run scripts/build-app.sh first" >&2; exit 1; }
 
@@ -55,13 +58,56 @@ esac
 ZIP="$ROOT/build/$NAME-$VERSION.zip"
 DMG="$ROOT/build/$NAME-$VERSION.dmg"
 
-# Submits a file, waits up to $NOTARY_TIMEOUT, and stops with Apple's log unless the result is Accepted
+# Runs a command for at most $1 seconds (macOS has no timeout(1)). The alarm survives exec, so a command that runs too
+# long dies of SIGALRM and the exit status is 142.
+with_limit() {
+  local secs="$1"
+  shift
+  perl -e 'alarm shift @ARGV; exec @ARGV or die "exec $ARGV[0]: $!\n"' "$secs" "$@"
+}
+
+# hdiutil sometimes leaves its diskimages-helper running after it returns. While that helper lives, notarytool's first
+# look at the DMG ("disk image potentiality test") blocks before anything is uploaded, and --timeout does not count that
+# part: 0.1.0 and 0.1.2 both hung there, 0.1.2 for five hours. The DMG is complete once hdiutil has returned, so helpers
+# that appeared since $1 (a list from helpers) are given ten seconds to exit, then ended (they ignored TERM both times).
+helpers() { pgrep -x diskimages-helper | sort || true; }
+end_new_helpers() {
+  local before="$1" left i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    left="$(comm -13 <(echo "$before") <(helpers))"
+    [ -z "$left" ] && return 0
+    sleep 1
+  done
+  echo "Ending diskimages-helper left running by hdiutil: $(echo $left)" >&2
+  kill -TERM $left 2>/dev/null || true
+  sleep 3
+  left="$(comm -13 <(echo "$before") <(helpers))"
+  if [ -n "$left" ]; then kill -KILL $left 2>/dev/null || true; fi
+}
+HELPERS_BEFORE="$(helpers)"
+
+# Uploads a file (twice at most, $SUBMIT_LIMIT seconds each), waits up to $NOTARY_TIMEOUT for Apple's result, and stops
+# with Apple's log unless the result is Accepted
 notarize() {
-  local file="$1" out id status
-  # stdout is the JSON result; progress and errors go to stderr (shown as they come)
-  out="$(xcrun notarytool submit "$file" --keychain-profile "$PROFILE" --wait --timeout "$NOTARY_TIMEOUT" \
+  local file="$1" out="" id="" status="" rc try
+  for try in 1 2; do
+    rc=0
+    # stdout is the JSON result; progress and errors go to stderr (shown as they come)
+    out="$(with_limit "$SUBMIT_LIMIT" "$NOTARYTOOL" submit "$file" --keychain-profile "$PROFILE" \
+           --output-format json)" || rc=$?
+    id="$(plutil -extract id raw -o - - <<<"$out" 2>/dev/null || true)"
+    [ -n "$id" ] && break
+    if [ "$rc" -eq 142 ] && [ "$try" -eq 1 ]; then
+      echo "notarytool: uploading $(basename "$file") took over ${SUBMIT_LIMIT}s — trying again" >&2
+      end_new_helpers "$HELPERS_BEFORE"
+      continue
+    fi
+    echo "$out" >&2
+    echo "FATAL: could not upload $(basename "$file") for notarization (exit $rc)" >&2
+    exit 1
+  done
+  out="$(xcrun notarytool wait "$id" --keychain-profile "$PROFILE" --timeout "$NOTARY_TIMEOUT" \
          --output-format json || true)"
-  id="$(plutil -extract id raw -o - - <<<"$out" 2>/dev/null || true)"
   status="$(plutil -extract status raw -o - - <<<"$out" 2>/dev/null || true)"
   echo "notarytool: $(basename "$file") ${status:-no result} ${id}"
   if [ "$status" != "Accepted" ]; then
@@ -85,7 +131,9 @@ rm -rf "$STAGE" "$DMG"
 mkdir -p "$STAGE"
 ditto --noextattr "$APP" "$STAGE/$NAME.app"   # no quarantine or other attributes from this Mac
 ln -s /Applications "$STAGE/Applications"
+HELPERS_BEFORE="$(helpers)"
 hdiutil create -volname "$NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+end_new_helpers "$HELPERS_BEFORE"
 rm -rf "$STAGE"
 # Without --identifier, codesign derives it from the file name ("Tweencap-0")
 codesign --force --timestamp --sign "$SIGNER" --identifier "$BUNDLE_ID.dmg" "$DMG"
