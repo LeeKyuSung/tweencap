@@ -12,7 +12,7 @@ through Syphon, so you can stream or record it.
   (on the test iMac, about 100 to 140 ms from the capture card's timestamp to the screen). It is not meant for fast
   competitive games.
 - Built for 30 fps games sent over a 60 Hz signal (for example many PS5 games). Repeated frames are detected and
-  dropped before interpolation.
+  dropped before interpolation. Games that already run at 60 fps are shown as they are, without interpolation.
 
 ## Download
 
@@ -31,11 +31,15 @@ through Syphon, so you can stream or record it.
 
 ## Use
 
-1. Connect the capture card and open Tweencap. The first capture card found starts automatically.
+1. Connect the capture card and open Tweencap. It starts the capture card automatically and remembers the device
+   you use, so a webcam connected later is not picked by mistake. If several cameras are connected the first time,
+   settings open so you can choose.
    macOS asks for camera access (capture cards are cameras to macOS) and microphone access (to play the card's audio).
-   The window stays black for a few seconds at start while Tweencap times the interpolation sizes.
-2. Press `H` for settings: capture device, audio device, maximum interpolation size, and the options below.
-3. To use it in OBS, see [OBS](#obs) below.
+   For a few seconds at start the window shows a status line while Tweencap times the interpolation sizes.
+2. Press `H` (or `⌘,`) for settings: capture device, audio device, maximum interpolation size, and the options below.
+   Errors and notices also appear there.
+3. If the capture card is unplugged, Tweencap says so and starts again when the same card is plugged back in.
+4. To use it in OBS, see [OBS](#obs) below.
 
 | Key | Action |
 |---|---|
@@ -48,6 +52,8 @@ through Syphon, so you can stream or record it.
 | `I` | Stats overlay |
 | `P` | fps counter |
 | `O` or `⌘O` | Open a video file instead of a capture card (for testing) |
+
+The View menu lists the same keys.
 
 ### OBS
 
@@ -177,6 +183,7 @@ Tweencap은 30fps로 도는 콘솔 게임을 맥에서 60fps로 보여 주는 �
 - 사이 프레임을 만들려면 다음 프레임을 기다려야 해서 화면이 늦게 보입니다(시험한 아이맥에서 캡처보드 시각부터 화면까지 약 100에서 140ms).
   빠른 대전 게임에는 맞지 않습니다.
 - 60Hz 신호로 나오는 30fps 게임(PS5의 많은 게임)에 맞췄습니다. 같은 그림이 두 번 오는 프레임은 보간 전에 걸러 냅니다.
+  이미 60fps로 도는 게임은 보간하지 않고 그대로 보여 줍니다.
 
 ### 내려받기
 
@@ -194,14 +201,16 @@ Tweencap은 30fps로 도는 콘솔 게임을 맥에서 60fps로 보여 주는 �
 
 ### 쓰는 법
 
-1. 캡처보드를 연결하고 Tweencap을 엽니다. 처음 찾은 캡처보드로 바로 시작합니다.
+1. 캡처보드를 연결하고 Tweencap을 엽니다. 캡처보드로 바로 시작하고, 쓴 장치를 기억해서 나중에 웹캠을 꽂아도
+   잘못 잡지 않습니다. 처음에 카메라가 여러 대 연결돼 있으면 설정이 열려 고를 수 있습니다.
    카메라 권한(맥은 캡처보드를 카메라로 봄)과 마이크 권한(캡처보드 소리 재생)을 묻습니다.
-   시작할 때 보간 크기를 재느라 몇 초 동안 창이 검게 보입니다.
-2. `H`를 누르면 설정이 열립니다: 캡처 장치, 소리 장치, 보간 해상도 상한, 아래 기능들.
-3. OBS에서 쓰는 법은 아래 OBS 절에 있습니다.
+   시작할 때 보간 크기를 재는 몇 초 동안 창에 상태 글이 나옵니다.
+2. `H`(또는 `⌘,`)를 누르면 설정이 열립니다: 캡처 장치, 소리 장치, 보간 해상도 상한, 아래 기능들. 오류와 안내도 여기에 나옵니다.
+3. 캡처보드를 뽑으면 알려 주고, 같은 캡처보드를 다시 꽂으면 이어서 받습니다.
+4. OBS에서 쓰는 법은 아래 OBS 절에 있습니다.
 
 키: `스페이스` 보간 · `D` 선명 합성 · `M` 사이 프레임 고침(장면 전환·자막 번짐, CPU를 더 쓰고 지연이 조금 늘어남) ·
-`S` OBS 내보내기 · `F` 전체 화면 · `H` 설정 · `I` 정보 · `P` fps · `O`(`⌘O`) 영상 파일 열기(시험용)
+`S` OBS 내보내기 · `F` 전체 화면 · `H` 설정 · `I` 정보 · `P` fps · `O`(`⌘O`) 영상 파일 열기(시험용). 보기 메뉴에도 같은 키가 있습니다.
 
 ### OBS
 
