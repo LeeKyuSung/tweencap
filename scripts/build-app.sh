@@ -23,7 +23,7 @@ ENT="$ROOT/build/$NAME.entitlements"
 # microphone permission. A real certificate avoids that.
 SIGN_ID="${SIGN_ID:-}"
 if [ -z "$SIGN_ID" ]; then
-  IDS="$(security find-identity -v -p codesigning 2>/dev/null)"
+  IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
   SIGN_ID="$(awk -F'"' '/Developer ID Application/ {print $2; exit}' <<<"$IDS")"
   [ -z "$SIGN_ID" ] && SIGN_ID="$(awk -F'"' '/Apple Development/ {print $2; exit}' <<<"$IDS")"
 fi
@@ -38,9 +38,27 @@ case "$SIGN_ID" in "Developer ID Application"*) TIMESTAMP="--timestamp" ;; esac
 swift build -c release --product "$NAME"
 BIN="$(swift build -c release --show-bin-path)/$NAME"
 
+# The commit this build comes from goes into Info.plist ("-dirty" with uncommitted changes); notarize.sh only
+# releases a build of a clean HEAD
+COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null || true)" ]; then
+  COMMIT="$COMMIT-dirty"
+fi
+
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN" "$APP/Contents/MacOS/$NAME"
+# Debug symbols go to a dSYM kept per version (build/dSYM) and are stripped from the shipped binary, which also
+# removes this Mac's source paths (/Users/...) from it
+DSYM="$ROOT/build/dSYM/$NAME-$VERSION-$BUILD_NUMBER.dSYM"
+mkdir -p "$ROOT/build/dSYM"
+rm -rf "$DSYM"
+dsymutil "$BIN" -o "$DSYM"
+strip -S "$APP/Contents/MacOS/$NAME"
+# grep -c reads everything (grep -q would stop early and make strings die of SIGPIPE under pipefail)
+if strings - "$APP/Contents/MacOS/$NAME" | grep -c "$ROOT" >/dev/null; then
+  echo "WARNING: the binary still contains source paths under $ROOT" >&2
+fi
 ditto "$ROOT/build/Syphon/Syphon.framework" "$APP/Contents/Frameworks/Syphon.framework"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE.txt"
 cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
@@ -63,6 +81,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>CFBundleShortVersionString</key><string>${VERSION}</string>
 	<key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
+	<key>TweencapSourceCommit</key><string>${COMMIT}</string>
 	<key>CFBundleDevelopmentRegion</key><string>en</string>
 	<key>NSHumanReadableCopyright</key><string>Copyright © 2026 Kyusung Lee. Licensed under the GNU GPL v3.0.</string>
 	<key>LSMinimumSystemVersion</key><string>26.0</string>
@@ -111,4 +130,5 @@ SIGNED_ENT="$(codesign -d --entitlements - "$APP" 2>&1)"
 grep -q 'com.apple.security.device.camera' <<<"$SIGNED_ENT" \
   || { echo "FATAL: camera entitlement missing from the signature" >&2; exit 1; }
 
-echo "OK  $APP (version $VERSION, signed with: $SIGN_ID)"
+echo "OK  $APP (version $VERSION, commit $COMMIT, signed with: $SIGN_ID)"
+echo "    dSYM $DSYM"
