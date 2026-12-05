@@ -34,9 +34,34 @@ struct TweencapApp: App {
             CommandGroup(replacing: .appInfo) {
                 Button(loc("About Tweencap", "Tweencap 정보")) { About.show() }
             }
+            CommandGroup(replacing: .appSettings) {
+                Button(loc("Settings…", "설정…")) { model.showPanel = true }
+                    .keyboardShortcut(",")
+            }
             CommandGroup(replacing: .newItem) {
                 Button(loc("Open Video File…", "영상 파일 열기…")) { model.openFilePanel() }
                     .keyboardShortcut("o")
+            }
+            // The View menu lists the single-key shortcuts. The keys themselves are handled by AppModel.handleKey
+            // (a local key monitor sees them before the menu does), so each key acts once.
+            CommandGroup(before: .toolbar) {
+                Toggle(loc("Settings Panel", "설정 패널"), isOn: $model.showPanel)
+                    .keyboardShortcut("h", modifiers: [])
+                Divider()
+                Toggle(loc("Interpolation (60 fps)", "보간(60fps)"), isOn: $model.fgEnabled)
+                    .keyboardShortcut(.space, modifiers: [])
+                Toggle(loc("Detail Composite", "선명 합성"), isOn: $model.detailEnabled)
+                    .keyboardShortcut("d", modifiers: [])
+                Toggle(loc("Repair In-between Frames", "사이 프레임 고침"), isOn: $model.midFixEnabled)
+                    .keyboardShortcut("m", modifiers: [])
+                Toggle(loc("Send to OBS", "OBS로 내보내기"), isOn: $model.syphonEnabled)
+                    .keyboardShortcut("s", modifiers: [])
+                Divider()
+                Toggle(loc("Stats", "정보"), isOn: $model.showStats)
+                    .keyboardShortcut("i", modifiers: [])
+                Toggle(loc("FPS Counter", "fps 표시"), isOn: $model.showFps)
+                    .keyboardShortcut("p", modifiers: [])
+                Divider()
             }
         }
     }
@@ -159,7 +184,12 @@ final class AppModel: ObservableObject {
     @Published var audioDevices: [AVCaptureDevice] = []
     @Published var selectedVideo = ""
     @Published var selectedAudio = ""
-    @Published var message = ""
+    /// A notice or error for the user. Setting one opens the settings panel, where it is shown.
+    @Published var message = "" { didSet { if !message.isEmpty { showPanel = true } } }
+    /// False until the first frame of the current source is shown (the window stays black meanwhile: the
+    /// interpolation size is chosen first, about 3.5 s on an M1 Pro), so a status line is shown instead.
+    @Published var hasPicture = false
+    @Published var waitingText = loc("Starting", "시작 중")
     @Published var sourceName = loc("none", "없음")
 
     let pipeline = Pipeline()
@@ -202,6 +232,7 @@ final class AppModel: ObservableObject {
         v.onPresent = { [weak self] f in
             MainActor.assumeIsolated {
                 if f.kind == .mid { self?.presentedMid += 1 } else { self?.presentedReal += 1 }
+                if self?.hasPicture == false { self?.hasPicture = true }
                 self?.maybeSnapshot(f)
             }
         }
@@ -337,7 +368,6 @@ final class AppModel: ObservableObject {
                 let name = saved.string(forKey: SavedCapture.videoName) ?? loc("The capture card", "캡처보드")
                 message = loc("\(name) is not connected. Capture starts when it is connected, or choose another device here.",
                               "\(name) 장치가 연결돼 있지 않습니다. 연결하면 받기 시작합니다. 다른 장치는 여기서 고를 수 있습니다.")
-                showPanel = true
             }
             return
         }
@@ -348,11 +378,9 @@ final class AppModel: ObservableObject {
         } else if external.isEmpty {
             message = loc("No capture card found. Press [O] to open a video file for testing.",
                           "캡처보드가 없습니다. [O]로 영상 파일을 열어 시험할 수 있습니다.")
-            showPanel = true
         } else {
             message = loc("Several capture devices are connected. Choose the capture card here.",
                           "캡처 장치가 여러 개 연결돼 있습니다. 여기서 캡처보드를 고르세요.")
-            showPanel = true
         }
     }
 
@@ -393,7 +421,6 @@ final class AppModel: ObservableObject {
         selectedVideo = ""
         message = loc("\(name) was disconnected. Capture starts again when it is connected.",
                       "\(name) 연결이 끊겼습니다. 다시 연결하면 이어서 받습니다.")
-        showPanel = true
     }
 
     private func deviceConnected(id: String) {
@@ -414,7 +441,6 @@ final class AppModel: ObservableObject {
 
     private func captureFailed(_ text: String) {
         message = loc("Capture stopped: \(text)", "캡처가 멈췄습니다: \(text)")
-        showPanel = true
     }
 
     /// The audio device whose name matches the capture card (capture cards usually expose an audio device of the same
@@ -448,6 +474,7 @@ final class AppModel: ObservableObject {
         sourceName = url.lastPathComponent
         selectedVideo = ""
         message = ""
+        hasPicture = false
     }
 
     func openFilePanel() {
@@ -471,7 +498,6 @@ final class AppModel: ObservableObject {
             guard await AVCaptureDevice.requestAccess(for: .video) else {
                 message = loc("Camera access is needed (System Settings > Privacy & Security > Camera). macOS treats capture cards as cameras.",
                               "카메라 권한이 필요합니다(시스템 설정 > 개인정보 보호 및 보안 > 카메라). 맥은 캡처보드를 카메라로 봅니다.")
-                showPanel = true
                 return
             }
             if audio != nil { _ = await AVCaptureDevice.requestAccess(for: .audio) }
@@ -487,6 +513,7 @@ final class AppModel: ObservableObject {
                 source = cs
                 capturingID = dev.uniqueID
                 waitingForID = nil
+                hasPicture = false
                 sourceName = dev.localizedName + (format.map { " (\(CaptureSource.describe($0)))" } ?? "")
                 message = ""
                 let saved = UserDefaults.standard
@@ -505,24 +532,37 @@ final class AppModel: ObservableObject {
 
     private func installKeys() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self else { return event }
-                if event.modifierFlags.contains(.command) { return event }
-                switch event.charactersIgnoringModifiers?.lowercased() {
-                case " ": self.fgEnabled.toggle()
-                case "d": self.detailEnabled.toggle()
-                case "f": self.toggleFullScreen()
-                case "m": self.midFixEnabled.toggle()
-                case "h": self.showPanel.toggle()
-                case "i": self.showStats.toggle()
-                case "p": self.showFps.toggle()
-                case "o": self.openFilePanel()
-                case "s": self.syphonEnabled.toggle()
-                default: return event
-                }
-                return nil
-            }
+            guard !event.modifierFlags.contains(.command), let key = event.charactersIgnoringModifiers?.lowercased()
+            else { return event }
+            let handled = MainActor.assumeIsolated { self?.handleKey(key) ?? false }
+            return handled ? nil : event
         }
+    }
+
+    /// Single-key shortcuts (listed in the View menu). Returns false for keys the app does not use.
+    private func handleKey(_ key: String) -> Bool {
+        switch key {
+        case " ": fgEnabled.toggle()
+        case "d": detailEnabled.toggle()
+        case "f": toggleFullScreen()
+        case "m": midFixEnabled.toggle()
+        case "h": showPanel.toggle()
+        case "i": showStats.toggle()
+        case "p": showFps.toggle()
+        case "o": openFilePanel()
+        case "s": syphonEnabled.toggle()
+        default: return false
+        }
+        return true
+    }
+
+    /// The status line shown in the window until the first frame arrives
+    private func waitingLine(status: String) -> String {
+        guard source != nil else {
+            return loc("No input — [H] settings · [O] open a video file", "입력 없음 — [H] 설정 · [O] 영상 파일 열기")
+        }
+        let first = loc("Waiting for the picture from \(sourceName)", "\(sourceName)에서 화면을 기다리는 중")
+        return status.isEmpty ? first : first + "\n" + status
     }
 
     private func tick() {
@@ -531,6 +571,7 @@ final class AppModel: ObservableObject {
         let dt = max(now - lastTick, 0.001)
         lastTick = now
         let s = pipeline.snapshot()
+        if !hasPicture { waitingText = waitingLine(status: s.status) }
         let inHz = Double(s.input) / dt
         let uniq = Double(s.unique) / dt
         let outReal = Double(presentedReal) / dt
@@ -642,6 +683,15 @@ struct ContentView: View {
         ZStack(alignment: .topLeading) {
             MetalViewRepresentable(model: model)
                 .ignoresSafeArea()
+            if !model.hasPicture {
+                Text(model.waitingText)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white.opacity(0.8))
+                    .multilineTextAlignment(.center)
+                    .padding(20)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
+            }
             if model.showStats {
                 Text(model.statsText)
                     .font(.system(size: 12, design: .monospaced))
