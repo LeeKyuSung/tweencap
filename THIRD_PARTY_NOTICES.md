@@ -6,7 +6,9 @@ Tweencap includes the following third-party software.
 
 Tweencap.app embeds Syphon.framework, built from source by `scripts/build-syphon.sh`
 (https://github.com/Syphon/Syphon-Framework, revision `f4761677a45b8034a3c2069ec0f3d2553da81fba`).
-It is used to send the picture to OBS. Its license:
+It is used to send the picture to OBS. The Metal server and client files of Syphon also carry the notice
+"Copyright 2020-2023 Maxime Touroute & Philippe Chaurand (www.millumin.com), bangnoise (Tom Butterworth) & vade
+(Anton Marini). All rights reserved." under the same license terms. Its license:
 
 ```
 Syphon Framework License:
