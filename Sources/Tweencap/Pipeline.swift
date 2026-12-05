@@ -313,7 +313,7 @@ final class Pipeline: @unchecked Sendable {
 
         if fg, let interp, let p = prev {
             let gap = t - p.time
-            if gap > 0.005 && gap < 0.12 {
+            if gap > Self.minInterpolationGap && gap < 0.12 {
                 do {
                     let r = try await interp.interpolate(previous: p.low, previousPTS: Self.cmTime(p.time),
                                                          current: low, currentPTS: Self.cmTime(t))
@@ -560,6 +560,12 @@ final class Pipeline: @unchecked Sendable {
     /// After this interval a frame counts as new even if it barely differs. It sits halfway between a 30 fps game's new
     /// frame (33.3 ms) and its repeat (16.7 ms), so a few ms of capture jitter cannot confuse the two.
     static let minUniqueInterval = 0.025
+    /// In-between frames are made only when two real frames are further apart than this. A 60 fps game already sends a
+    /// new frame every 16.7 ms; interpolating those made 120 frames per second, twice what the window and OBS show, and
+    /// spent GPU time the picture does not need (at 1080p one interpolation takes about 20 ms on an M4, so it could not
+    /// keep up). 22 ms sits between 60 fps (16.7 ms) and 45 fps (22.2 ms): 60 fps sources pass through as real frames,
+    /// and 30 to 45 fps sources are still interpolated.
+    static let minInterpolationGap = 0.022
     /// Capture period (60 Hz). Display times snap to this grid.
     static let capturePeriod = 1.0 / 60.0
 }
