@@ -48,7 +48,7 @@ cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.m
 CAMERA_EN="Tweencap needs camera access to receive the capture card picture (macOS treats capture cards as cameras)."
 MIC_EN="Tweencap needs microphone access to play the capture card's audio."
 CAMERA_KO="캡처보드 화면을 받으려면 카메라 권한이 필요합니다(맥은 캡처보드를 카메라로 봅니다)."
-MIC_KO="캡처보드 소리를 내보내려면 마이크 권한이 필요합니다."
+MIC_KO="캡처보드 소리를 재생하려면 마이크 권한이 필요합니다."
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

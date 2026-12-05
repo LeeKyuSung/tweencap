@@ -739,7 +739,7 @@ struct ControlPanel: View {
                 if !newValue.isEmpty { model.startCapture() }
             }
             Picker(loc("Audio", "소리"), selection: $model.selectedAudio) {
-                Text(loc("Do not play", "내보내지 않음")).tag("")
+                Text(loc("Do not play", "재생하지 않음")).tag("")
                 ForEach(model.audioDevices, id: \.uniqueID) { d in Text(d.localizedName).tag(d.uniqueID) }
             }
             .onChange(of: model.selectedAudio) { _, _ in
