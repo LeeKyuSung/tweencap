@@ -536,9 +536,13 @@ final class AppModel: ObservableObject {
 
     private func installKeys() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard !event.modifierFlags.contains(.command), let key = event.charactersIgnoringModifiers?.lowercased()
-            else { return event }
-            let handled = MainActor.assumeIsolated { self?.handleKey(key) ?? false }
+            guard !event.modifierFlags.contains(.command) else { return event }
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                // By key position, so the shortcuts also work while a Korean (or other non-Latin) input source is on
+                guard let key = (KeyLayout.asciiCharacter(keyCode: event.keyCode)
+                                 ?? event.charactersIgnoringModifiers)?.lowercased() else { return false }
+                return self?.handleKey(key) ?? false
+            }
             return handled ? nil : event
         }
     }
