@@ -267,14 +267,8 @@ final class AppModel: ObservableObject {
         }
         if let file = options.file {
             openFile(url: file, start: options.start, length: options.length)
-        } else if let dev = videoDevices.first(where: { $0.deviceType == .external }) {
-            selectedVideo = dev.uniqueID
-            selectedAudio = matchingAudio(for: dev)?.uniqueID ?? ""
-            startCapture()
         } else {
-            message = loc("No capture card found. Press [O] to open a video file for testing.",
-                          "캡처보드가 없습니다. [O]로 영상 파일을 열어 시험할 수 있습니다.")
-            showPanel = true
+            chooseCaptureAtLaunch()
         }
         applyLaunchFullscreen()  // if there is no window yet, this happens when it appears (onWindow)
         if let size = options.windowSize {
@@ -311,6 +305,50 @@ final class AppModel: ObservableObject {
     func refreshDevices() {
         videoDevices = CaptureSource.videoDevices()
         audioDevices = CaptureSource.audioDevices()
+    }
+
+    /// UserDefaults keys for the capture device last started: video uniqueID and name, audio uniqueID ("" = do not play)
+    private enum SavedCapture {
+        static let video = "captureVideoID"
+        static let videoName = "captureVideoName"
+        static let audio = "captureAudioID"
+    }
+
+    /// At launch: the remembered capture device. Without one, the only external camera. With two or more, settings
+    /// open instead, because the first one can be a USB webcam (its microphone then plays through the speakers and
+    /// echoes) rather than the capture card.
+    private func chooseCaptureAtLaunch() {
+        if let id = UserDefaults.standard.string(forKey: SavedCapture.video),
+           let dev = videoDevices.first(where: { $0.uniqueID == id }) {
+            select(dev)
+            startCapture()
+            return
+        }
+        let external = videoDevices.filter { $0.deviceType == .external }
+        if external.count == 1 {
+            select(external[0])
+            startCapture()
+        } else if external.isEmpty {
+            message = loc("No capture card found. Press [O] to open a video file for testing.",
+                          "캡처보드가 없습니다. [O]로 영상 파일을 열어 시험할 수 있습니다.")
+            showPanel = true
+        } else {
+            message = loc("Several capture devices are connected. Choose the capture card here.",
+                          "캡처 장치가 여러 개 연결돼 있습니다. 여기서 캡처보드를 고르세요.")
+            showPanel = true
+        }
+    }
+
+    /// Selects a capture device with the audio remembered for it, or else the audio device of the same name
+    private func select(_ dev: AVCaptureDevice) {
+        selectedVideo = dev.uniqueID
+        let saved = UserDefaults.standard
+        if saved.string(forKey: SavedCapture.video) == dev.uniqueID, let audio = saved.string(forKey: SavedCapture.audio),
+           audio.isEmpty || audioDevices.contains(where: { $0.uniqueID == audio }) {
+            selectedAudio = audio
+        } else {
+            selectedAudio = matchingAudio(for: dev)?.uniqueID ?? ""
+        }
     }
 
     /// The audio device whose name matches the capture card (capture cards usually expose an audio device of the same
@@ -376,6 +414,10 @@ final class AppModel: ObservableObject {
                 source = cs
                 sourceName = dev.localizedName + (format.map { " (\(CaptureSource.describe($0)))" } ?? "")
                 message = ""
+                let saved = UserDefaults.standard
+                saved.set(dev.uniqueID, forKey: SavedCapture.video)
+                saved.set(dev.localizedName, forKey: SavedCapture.videoName)
+                saved.set(audio?.uniqueID ?? "", forKey: SavedCapture.audio)
             } catch {
                 message = loc("Could not start capture: \(error)", "캡처 시작 실패: \(error)")
             }
