@@ -55,9 +55,14 @@ final class Pipeline: @unchecked Sendable {
         /// in-between frame is skipped
         var interpErrors = 0
         /// In-between frame repair (MidFixer) since the last call: replaced by the previous real frame at a scene cut,
-        /// subtitle area repaired
+        /// text repaired per pixel, and among those: whole-picture pans (full-screen map) composited, moving markers
+        /// redrawn, moving text rows drawn, subtitle changes
         var fixCuts = 0
-        var fixSubs = 0
+        var fixPixels = 0
+        var fixTrans = 0
+        var fixMarks = 0
+        var fixTexts = 0
+        var fixSwitch = 0
         /// Since the last call: in-between frames that were shown later than their time because they were made late,
         /// and frames skipped while catching up on a backlog
         var lateShown = 0
@@ -97,12 +102,17 @@ final class Pipeline: @unchecked Sendable {
     /// Times of engine exceptions within the last minute
     private var exceptionTimes: [Double] = []
 
-    /// In-between frame repair (scene cuts and subtitle artifacts, FGCore MidFixer). Both when interpolating at source
-    /// size; scene cuts only when interpolating smaller (then static areas such as subtitles are filled at source
-    /// resolution by the renderer's detail composite).
-    private let fixer = MidFixer()
+    /// In-between frame repair (scene cuts and on-screen text, FGCore MidFixer with the per-pixel method). Both when
+    /// interpolating at source size; scene cuts only when interpolating smaller (then static areas such as text are
+    /// filled at source resolution by the renderer's detail composite).
+    private let fixer: MidFixer = {
+        var o = MidFixer.Options()
+        o.method = .pixel
+        return MidFixer(options: o)
+    }()
     private let cutFixer: MidFixer = {
         var o = MidFixer.Options()
+        o.method = .pixel
         o.subtitle = false
         return MidFixer(options: o)
     }()
@@ -241,7 +251,11 @@ final class Pipeline: @unchecked Sendable {
             counters.lateMids = 0
             counters.drops = 0
             counters.fixCuts = 0
-            counters.fixSubs = 0
+            counters.fixPixels = 0
+            counters.fixTrans = 0
+            counters.fixMarks = 0
+            counters.fixTexts = 0
+            counters.fixSwitch = 0
             counters.lateShown = 0
             counters.catchUps = 0
             return s
@@ -315,24 +329,44 @@ final class Pipeline: @unchecked Sendable {
             let gap = t - p.time
             if gap > Self.minInterpolationGap && gap < 0.12 {
                 do {
-                    let r = try await interp.interpolate(previous: p.low, previousPTS: Self.cmTime(p.time),
+                    let fixr = interp.width == w ? fixer : cutFixer
+                    let fixOn = midFixEnabled
+                    // The repair's checks that need no in-between frame (scene cut, pan, subtitle change, moving markers
+                    // and text) run on the CPU while the interpolation runs
+                    var plan: MidFixer.PixelPlan?
+                    let r: Interpolator.Result
+                    if fixOn && fixr.options.method == .pixel {
+                        let cur = low
+                        async let ir = interp.interpolate(previous: p.low, previousPTS: Self.cmTime(p.time),
+                                                          current: cur, currentPTS: Self.cmTime(t))
+                        plan = fixr.planPixel(previous: p.low, current: low)
+                        r = try await ir
+                    } else {
+                        r = try await interp.interpolate(previous: p.low, previousPTS: Self.cmTime(p.time),
                                                          current: low, currentPTS: Self.cmTime(t))
+                    }
                     interpErrorStreak = 0
                     var midBuf = r.interpolated
                     var detail = interp.width < w ? OutFrame.Detail(aFull: p.full, bFull: full, aLow: p.low, bLow: low) : nil
-                    // Repair: at a scene cut show the previous real frame (source resolution); if subtitles broke,
-                    // replace that area with the previous real frame
-                    if midFixEnabled {
-                        let (out, rep) = (interp.width == w ? fixer : cutFixer)
-                            .fix(previous: p.low, current: low, mid: r.interpolated)
+                    // Repair: at a scene cut show the previous real frame (source resolution); if text broke, repair it
+                    if fixOn {
+                        let (out, rep) = plan.map { fixr.applyPixel($0, previous: p.low, current: low, mid: r.interpolated) }
+                            ?? fixr.fix(previous: p.low, current: low, mid: r.interpolated)
                         switch rep.action {
                         case .cut:
                             midBuf = p.full
                             detail = nil
                             lock.withLock { counters.fixCuts += 1 }
-                        case .subtitle:
-                            midBuf = out
-                            lock.withLock { counters.fixSubs += 1 }
+                        case .subtitle, .pixel:
+                            // If out is the previous real frame at interpolation size (pan fallback), show it at source size
+                            if out === p.low && interp.width < w { midBuf = p.full; detail = nil } else { midBuf = out }
+                            lock.withLock {
+                                counters.fixPixels += 1
+                                if rep.translated { counters.fixTrans += 1 }
+                                if rep.pxMark >= 30 { counters.fixMarks += 1 }
+                                if rep.pxText >= 30 { counters.fixTexts += 1 }
+                                if rep.switched { counters.fixSwitch += 1 }
+                            }
                         case .none:
                             break
                         }

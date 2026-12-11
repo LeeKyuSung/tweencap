@@ -172,10 +172,10 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var syphonEnabled = true { didSet { updateSyphon() } }
-    /// In-between frame repair: the previous real frame at scene cuts, and only the subtitle area when subtitles break
-    /// (FGCore MidFixer). [M]. Off by default because it costs CPU and delay: on an M4 iMac with a 1080p source, the
-    /// app's average CPU went from 18% to 35% and the median delay from 36 ms to 51 ms, with fps unchanged.
-    /// The choice is remembered.
+    /// In-between frame repair: the previous real frame at scene cuts, and on-screen text repaired per pixel on the GPU
+    /// (FGCore MidFixer, StaticFixGPU). [M]. Off by default because it costs CPU, GPU time and some delay: on an M1 Pro
+    /// MacBook with a 720p video file, the app's average CPU went from 8% to about 20% and the median delay from 49 ms
+    /// to about 56 ms. The choice is remembered.
     @Published var midFixEnabled = UserDefaults.standard.bool(forKey: "midFix") {
         didSet {
             pipeline.midFixEnabled = midFixEnabled
@@ -602,7 +602,10 @@ final class AppModel: ObservableObject {
                 : loc("no receiver", "받는 곳 없음"))
         }
         let errors = s.interpErrors > 0 ? loc(" · skipped errors \(s.interpErrors)", " · 넘긴 오류 \(s.interpErrors)") : ""
-        let fixes = midFixEnabled ? loc("scene cuts \(s.fixCuts) · subtitles \(s.fixSubs)", "장면 전환 \(s.fixCuts) · 자막 \(s.fixSubs)") : off
+        let fixes = midFixEnabled
+            ? loc("scene cuts \(s.fixCuts) · text \(s.fixPixels) (pans \(s.fixTrans) · markers \(s.fixMarks) · moving text \(s.fixTexts) · subtitle changes \(s.fixSwitch))",
+                  "장면 전환 \(s.fixCuts) · 글자 \(s.fixPixels)(화면 이동 \(s.fixTrans) · 표시 \(s.fixMarks) · 글자 이동 \(s.fixTexts) · 자막 바뀜 \(s.fixSwitch))")
+            : off
         if L10n.korean {
             statsText = """
             입력  \(sourceName) · \(s.sourceSize) · \(f1(inHz))Hz · 고유 \(f1(uniq))fps
@@ -641,7 +644,8 @@ final class AppModel: ObservableObject {
                 "status": s.status, "vsync_hz": vsyncHz, "occluded": occluded,
                 "syphon": syphon != nil, "syphon_fps": syFps, "syphon_clients": sy?.hasClients ?? false,
                 "interp_errors": s.interpErrors, "mach_ports": machPortCount(),
-                "midfix": midFixEnabled, "fix_cut": s.fixCuts, "fix_sub": s.fixSubs,
+                "midfix": midFixEnabled, "fix_cut": s.fixCuts, "fix_px": s.fixPixels, "fix_trans": s.fixTrans,
+                "fix_mark": s.fixMarks, "fix_text": s.fixTexts, "fix_sw": s.fixSwitch,
             ]
             if let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) {
                 h.write(data)
@@ -761,7 +765,7 @@ struct ControlPanel: View {
             Toggle(loc("Make 60 fps with interpolation", "보간으로 60fps 만들기"), isOn: $model.fgEnabled)
             Toggle(loc("Detail composite (static areas at source resolution)", "선명 합성(멈춘 곳은 원래 해상도)"),
                    isOn: $model.detailEnabled)
-            Toggle(loc("Repair in-between frames (scene cuts, subtitle artifacts)", "사이 프레임 고침(장면 전환·자막 잔상)"),
+            Toggle(loc("Repair in-between frames (scene cuts, on-screen text)", "사이 프레임 고침(장면 전환·화면 글자)"),
                    isOn: $model.midFixEnabled)
             Toggle(loc("Send to OBS (Syphon 1920x1080, independent of window size)",
                        "OBS로 내보내기(Syphon 1920x1080, 창 크기와 상관없음)"), isOn: $model.syphonEnabled)
