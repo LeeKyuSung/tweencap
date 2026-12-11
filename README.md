@@ -45,7 +45,7 @@ through Syphon, so you can stream or record it.
 |---|---|
 | `Space` | Interpolation on/off |
 | `D` | Detail composite on/off (when interpolating below source resolution, static areas such as text and the HUD use the full-resolution frames) |
-| `M` | Repair in-between frames on/off (replaces broken frames at scene cuts and repairs smeared subtitles; uses more CPU and adds some delay) |
+| `M` | Repair in-between frames on/off (scene cuts, and on-screen text such as subtitles, prompts and maps; uses more CPU and GPU time and adds a few ms of delay; see [below](#repairing-in-between-frames)) |
 | `S` | Syphon output to OBS on/off |
 | `F` | Full screen |
 | `H` | Settings |
@@ -88,6 +88,24 @@ within 25 ms per frame. Some Macs accept a size they can only run far too slowly
 but needs about 93 ms per frame), so each candidate size is timed. When interpolating below the source resolution,
 the in-between frames are upscaled and the detail composite keeps static areas sharp. Real frames are always shown at
 source resolution.
+
+### Repairing in-between frames
+
+The interpolation estimates the motion of the whole picture, so on-screen text often comes out smeared, torn or doubled
+in the in-between frames, and at a scene cut the two scenes melt together. With repair on (`M`):
+
+- At a scene cut, the previous real frame is shown instead.
+- Text that stays still on screen (subtitles, HUD, menus, phone screens) is kept sharp pixel by pixel, wherever it is.
+  The picture around it stays at 60 fps.
+- When a full-screen map pans, place names stay intact and the map moves at 60 fps.
+- Markers and prompts that move with objects are drawn whole at their in-between position.
+
+Since 0.1.3 the repair works per pixel on the GPU across the whole picture. Earlier versions repaired only the subtitle
+area at the bottom by copying blocks from the previous real frame, which made the area around subtitles visibly drop to
+30 fps. Text is repaired only when interpolating at source resolution; below it, only scene cuts are repaired and the
+detail composite (`D`) keeps static text sharp. The repair was tuned on 1080p footage of console games, so some cases
+in other games may not be caught. On an M1 Pro MacBook with a 720p video file, it raised the app's CPU use from about
+8% to about 20% and the delay by about 7 ms.
 
 ### Command-line options
 
@@ -209,7 +227,7 @@ Tweencap은 30fps로 도는 콘솔 게임을 맥에서 60fps로 보여 주는 �
 3. 캡처보드를 뽑으면 알려 주고, 같은 캡처보드를 다시 꽂으면 이어서 받습니다.
 4. OBS에서 쓰는 법은 아래 OBS 절에 있습니다.
 
-키: `스페이스` 보간 · `D` 선명 합성 · `M` 사이 프레임 고침(장면 전환·자막 번짐, CPU를 더 쓰고 지연이 조금 늘어남) ·
+키: `스페이스` 보간 · `D` 선명 합성 · `M` 사이 프레임 고침(장면 전환·화면 글자, CPU와 GPU를 더 쓰고 지연이 몇 ms 늘어남) ·
 `S` OBS 내보내기 · `F` 전체 화면 · `H` 설정 · `I` 정보 · `P` fps · `O`(`⌘O`) 영상 파일 열기(시험용). 보기 메뉴에도 같은 키가 있습니다.
 
 ### OBS
@@ -240,6 +258,21 @@ Tweencap 설정의 소리에서 맨 위 항목(재생하지 않음)을 골라 �
 보간 크기는 시작할 때 고릅니다. 이 맥이 한 장을 25ms 안에 보간할 수 있는 가장 큰 크기(1080p까지)입니다.
 되는 크기라도 너무 느린 맥이 있어서(macOS 27의 M1 Pro는 1080p를 받지만 한 장에 약 93ms) 크기마다 시간을 재 봅니다.
 명령줄 옵션은 위 영어 표와 같습니다.
+
+### 사이 프레임 고침
+
+보간은 화면 전체의 움직임을 어림하기 때문에 사이 프레임에서 화면 글자가 번지거나 찢기거나 두 겹이 되기 쉽고,
+장면이 바뀌는 곳에서는 두 장면이 녹아 섞입니다. 고침을 켜면(`M`):
+
+- 장면이 바뀌는 곳에서는 앞 진짜 프레임을 대신 보여 줍니다.
+- 화면에 멈춰 있는 글자(자막, HUD, 메뉴, 휴대폰 화면)는 어디에 있든 점 단위로 또렷하게 지킵니다. 둘레 화면은 60fps 그대로입니다.
+- 전체 화면 지도를 움직일 때도 지명이 깨지지 않고 지도는 60fps로 움직입니다.
+- 물체를 따라 움직이는 표시와 안내 글자는 사이 자리에 온전히 그립니다.
+
+0.1.3부터 GPU에서 화면 전체를 점 단위로 고칩니다. 전에는 아래쪽 자막 자리만 앞 진짜 프레임의 네모 칸으로 바꿔서
+자막 둘레가 30fps로 끊겨 보였습니다. 글자 고침은 원래 해상도로 보간할 때만 하고, 그보다 작게 보간할 때는 장면 전환만
+고칩니다(멈춘 글자는 선명 합성 `D`가 맡음). 콘솔 게임 1080p 화면으로 맞췄기 때문에 다른 게임에서는 못 잡는 경우가
+있을 수 있습니다. M1 Pro 맥북에서 720p 영상 파일로 쟀을 때 앱 CPU가 약 8%에서 약 20%로, 지연이 약 7ms 늘었습니다.
 
 ### 시험한 장비
 
