@@ -27,6 +27,12 @@ import Metal
 ///   and C positions) that the shift explains get no static or subtitle-change repair (kFlags), and at the halfway
 ///   position pixels where P moved halfway and C moved back halfway agree are drawn as their average (the background
 ///   where they disagree stays interpolated).
+/// - Moving repeated patterns: static candidates whose in-between pixel is explained by another motion (across the
+///   pattern's grain) are left out of the static pixels (railing bars or double road lines moving by one pattern period
+///   matched in both real frames by chance; kRep turns kFlags bit 1 into 64).
+/// - Top and bottom edge rows (kEdge): the edge rows Apple's low-latency interpolation spoils at 1080 rows (it reads
+///   outside the top and bottom of the picture as 0) are filled from the real frames, moved by the edge band motion
+///   MidFixer measured (a green line at the bottom).
 public final class StaticFixGPU {
     /// Same layout as the shader (4 bytes per Int32 and Float)
     public struct Params: Sendable {
@@ -64,6 +70,14 @@ public final class StaticFixGPU {
         public var txExplain: Int32 = 16
         /// Letter body luma and outline luma (MidFixer passes txY and txOutY)
         public var txY: Int32 = 180, txOutY: Int32 = 110
+        /// Moving repeated patterns: a, for which the in-between frame matches both P moved by a and C moved back by a,
+        /// is searched across the pattern's grain from consMin to consR pixels in half-pixel steps (shift 2a between the
+        /// real frames). consR 0 turns the search off
+        public var consR: Int32 = 24, consMin: Int32 = 2
+        /// Top and bottom edge rows (kEdge): on (run sets it), horizontal segment width and count (one EdgeSeg per segment)
+        public var useEdge: Int32 = 0, edgeSegW: Int32 = 128, edgeSegN: Int32 = 0
+        /// Size of the list of pixels to search for moving repeated patterns (run sets it)
+        public var repCap: Int32 = 0
         public init() {}
     }
 
@@ -84,16 +98,29 @@ public final class StaticFixGPU {
             self.ix0 = Int32(ix0)
         }
     }
+    /// Motion of one segment of the top or bottom edge band (P → C, full-size pixels). MidFixer measures it
+    public struct EdgeSeg: Sendable {
+        public var dx: Int32, dy: Int32
+        public init(dx: Int, dy: Int) { self.dx = Int32(dx); self.dy = Int32(dy) }
+    }
+    /// The most rows the edge fill handles (top band |dy|/2, bottom band |dy|/2 + 2; MidFixer.edgeRange 48 plus 10 pixels
+    /// of refinement gives up to 58 pixels)
+    public static let edgeMaxRows = 32
     public static let maxMarkers = 16
     public static let maxTexts = 8
 
     /// Changed pixels (luma changed by more than countMin): the static, pan and change shares and the total
     public struct Counts {
+        /// Luma pixels changed by the top and bottom edge row fill
+        public var edge = 0
         public var stat = 0, trans = 0, sw = 0, total = 0, big = 0
         /// Pixels whose luma moving-marker repair changed by more than countMin (drawing and ghost erasing)
         public var mark = 0
         /// Pixels whose luma moving-text drawing changed by more than countMin
         public var text = 0
+        /// Moving repeated patterns: static candidates whose in-between frame motion was searched, and those of them left
+        /// out as a moving pattern
+        public var repTried = 0, repMoving = 0
         /// Time the GPU actually spent (command buffer start to end, without waiting)
         public var kernelMS = 0.0
     }
@@ -104,6 +131,13 @@ public final class StaticFixGPU {
     private let blendPS: MTLComputePipelineState
     private let markPS: MTLComputePipelineState
     private let textPS: MTLComputePipelineState
+    private let edgePS: MTLComputePipelineState
+    private let repArgsPS: MTLComputePipelineState
+    private let repPS: MTLComputePipelineState
+    /// Moving repeated patterns: the list of pixels to search that kFlags gathers (x | y << 16), and the threadgroup
+    /// count to run for it (indirect dispatch arguments)
+    private var repList: MTLBuffer?
+    private let repArgs: MTLBuffer
     private var cache: CVMetalTextureCache?
     private var flags: MTLTexture?
     private let counters: MTLBuffer
@@ -123,12 +157,17 @@ public final class StaticFixGPU {
             blendPS = try make("kBlend")
             markPS = try make("kMark")
             textPS = try make("kTextMv")
+            edgePS = try make("kEdge")
+            repArgsPS = try make("kRepArgs")
+            repPS = try make("kRep")
         } catch {
             NSLog("StaticFixGPU shader error: \(error)")
             return nil
         }
-        guard let b = device.makeBuffer(length: 32, options: .storageModeShared) else { return nil }
+        guard let b = device.makeBuffer(length: 64, options: .storageModeShared),
+              let a = device.makeBuffer(length: 16, options: .storageModePrivate) else { return nil }
         counters = b
+        repArgs = a
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
         guard cache != nil else { return nil }
     }
@@ -148,22 +187,27 @@ public final class StaticFixGPU {
     }
 
     private func scratch(_ w: Int, _ h: Int) -> Bool {
-        if let f = flags, f.width == w, f.height == h { return true }
+        if let f = flags, f.width == w, f.height == h, repList != nil { return true }
         let fd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Uint, width: w, height: h, mipmapped: false)
         fd.usage = [.shaderRead, .shaderWrite]
         fd.storageMode = .private
         flags = device.makeTexture(descriptor: fd)
-        return flags != nil
+        // At most 1/8 of the picture is searched (pixels beyond that are not searched and stay static, as without the
+        // search; 1080p tests had at most tens of thousands)
+        repList = device.makeBuffer(length: max(4, w * h / 8) * 4, options: .storageModePrivate)
+        return flags != nil && repList != nil
     }
 
     /// Repairs M in place. Returns nil on failure (M is then unchanged)
     public func run(previous p: CVPixelBuffer, current c: CVPixelBuffer, mid m: CVPixelBuffer, params: Params,
-                    beforePrevious pp: CVPixelBuffer? = nil, markers: [Marker] = [], texts: [Marker] = []) -> Counts? {
+                    beforePrevious pp: CVPixelBuffer? = nil, markers: [Marker] = [], texts: [Marker] = [],
+                    edges: [EdgeSeg] = []) -> Counts? {
         var prm = params
         let w = CVPixelBufferGetWidth(m), h = CVPixelBufferGetHeight(m)
         prm.w = Int32(w)
         prm.h = Int32(h)
-        guard scratch(w, h), let flags else { return nil }
+        guard scratch(w, h), let flags, let repList else { return nil }
+        prm.repCap = Int32(repList.length / 4)
         var keep: [CVMetalTexture] = []
         let yuv = prm.kind == 0
         let yf: MTLPixelFormat = yuv ? .r8Unorm : .rgba16Float
@@ -196,16 +240,51 @@ public final class StaticFixGPU {
         prm.useTx = txs.isEmpty ? 0 : 1
         prm.txCount = Int32(txs.count)
         if txs.isEmpty { txs.append(Marker(x0: 0, y0: 0, x1: 0, y1: 0, dx: 0, dy: 0, ax: 0, ay: 0)) }
-        memset(counters.contents(), 0, 32)
+        // Top and bottom edge rows: top band segments, then bottom band segments. 420v only (the chroma plane is filled
+        // too)
+        var egs = yuv && !edges.isEmpty && edges.count % 2 == 0 ? edges : []
+        prm.useEdge = egs.isEmpty ? 0 : 1
+        prm.edgeSegN = Int32(egs.count / 2)
+        if egs.isEmpty { egs.append(EdgeSeg(dx: 0, dy: 0)) }
+        memset(counters.contents(), 0, 64)
         guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return nil }
         let tg = MTLSize(width: 16, height: 16, depth: 1)
         let grid = MTLSize(width: (w + 15) / 16, height: (h + 15) / 16, depth: 1)
+        if prm.useEdge != 0 {
+            // First: fill the top and bottom edge rows the interpolation spoiled (reading outside the picture as 0) from
+            // the real frames (the checks and repairs after this see the filled M)
+            enc.setComputePipelineState(edgePS)
+            enc.setTextures([pY, pC, cY, cC, mY, mC], range: 0..<6)
+            enc.setBytes(&prm, length: MemoryLayout<Params>.stride, index: 0)
+            enc.setBuffer(counters, offset: 0, index: 1)
+            enc.setBytes(&egs, length: MemoryLayout<EdgeSeg>.stride * egs.count, index: 7)
+            enc.dispatchThreadgroups(MTLSize(width: (w + 15) / 16, height: (Self.edgeMaxRows + 15) / 16, depth: 2), threadsPerThreadgroup: tg)
+        }
         enc.setComputePipelineState(flagsPS)
         enc.setTextures([pY, pC, cY, cC, flags, ppY, mY, mC], range: 0..<8)
         enc.setBytes(&prm, length: MemoryLayout<Params>.stride, index: 0)
+        enc.setBuffer(counters, offset: 0, index: 1)
         enc.setBytes(&mks, length: MemoryLayout<Marker>.stride * mks.count, index: 2)
         enc.setBytes(&txs, length: MemoryLayout<Marker>.stride * txs.count, index: 4)
+        enc.setBuffer(repList, offset: 0, index: 5)
         enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+        if prm.consR > 0 {
+            // One thread per pixel kFlags put in the list (the GPU sets the threadgroup count from the list length). With
+            // the search inside kFlags, kFlags got heavier even in frames that did not need it (M1 Pro: shader 3.7 →
+            // 6.9 ms even with the search turned off)
+            enc.setComputePipelineState(repArgsPS)
+            enc.setBytes(&prm, length: MemoryLayout<Params>.stride, index: 0)
+            enc.setBuffer(counters, offset: 0, index: 1)
+            enc.setBuffer(repArgs, offset: 0, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+            enc.setComputePipelineState(repPS)
+            enc.setTextures([pY, cY, mY, flags], range: 0..<4)
+            enc.setBytes(&prm, length: MemoryLayout<Params>.stride, index: 0)
+            enc.setBuffer(counters, offset: 0, index: 1)
+            enc.setBuffer(repList, offset: 0, index: 5)
+            enc.dispatchThreadgroups(indirectBuffer: repArgs, indirectBufferOffset: 0,
+                                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        }
         enc.setComputePipelineState(blendPS)
         enc.setTextures([pY, pC, cY, cC, mY, mC, flags], range: 0..<7)
         enc.setBytes(&prm, length: MemoryLayout<Params>.stride, index: 0)
@@ -255,8 +334,8 @@ public final class StaticFixGPU {
         if let cache { CVMetalTextureCacheFlush(cache, 0) }
         guard cb.status == .completed else { return nil }
         let n = counters.contents().assumingMemoryBound(to: UInt32.self)
-        return Counts(stat: Int(n[0]), trans: Int(n[1]), sw: Int(n[2]), total: Int(n[3]), big: Int(n[4]), mark: Int(n[5]), text: Int(n[6]),
-                      kernelMS: (cb.gpuEndTime - cb.gpuStartTime) * 1000)
+        return Counts(edge: Int(n[9]), stat: Int(n[0]), trans: Int(n[1]), sw: Int(n[2]), total: Int(n[3]), big: Int(n[4]), mark: Int(n[5]), text: Int(n[6]),
+                      repTried: Int(n[7]), repMoving: Int(n[8]), kernelMS: (cb.gpuEndTime - cb.gpuStartTime) * 1000)
     }
 
     private static let source = """
@@ -284,7 +363,11 @@ public final class StaticFixGPU {
         float txE0; float txE1;
         int txExplain;
         int txY; int txOutY;
+        int consR; int consMin;
+        int useEdge; int edgeSegW; int edgeSegN;
+        int repCap;
     };
+    struct Eg { int dx; int dy; };
     struct Mk { int x0; int y0; int x1; int y1; int dx; int dy; int ax; int ay; float g; int ix0; };
 
     // Luma (0 to 255, video range 16 to 235). RGhA is converted with BT.709
@@ -324,9 +407,87 @@ public final class StaticFixGPU {
         return false;
     }
 
+    // Luma at a fractional position (x, y), bilinear
+    inline float Ybil(texture2d<float, access::read> t, float x, float y, constant Params& p) {
+        float fx = floor(x), fy = floor(y);
+        int ix = int(fx), iy = int(fy);
+        float u = x - fx, v = y - fy;
+        float a = Y(t, ix, iy, p), b = Y(t, ix + 1, iy, p), c = Y(t, ix, iy + 1, p), d = Y(t, ix + 1, iy + 1, p);
+        return mix(mix(a, b, u), mix(c, d, u), v);
+    }
+
+    // Moving repeated patterns: is the in-between frame M explained by motion at this pixel? a (half the shift 2a between
+    // the real frames) is searched only along the direction n across the pattern's grain (the gradient direction of the
+    // 5x5 structure tensor of the mean of the two frames), from consMin to consR pixels in half-pixel steps: a repeated
+    // pattern overlaps by chance because of motion across its grain, and motion along the grain does not show in that
+    // pattern. Both sides must hold (mean 3x3 luma difference within tS):
+    // (1) this spot of M matches both P moved by a (P(x-a)) and C moved back by a (C(x+a)) (the pattern moved in)
+    // (2) this pixel's P pattern is in M at x+a and its C pattern in M at x-a (this pixel's pattern moved away)
+    // With (1) alone, when a map moved far and the engine dragged static legend text along, leaving only flat background
+    // in its place, that background also matched the moved real frames' background, and the letter pixels were taken as
+    // a moving pattern. That text is not in M at x±a
+    // For sampling (kRep): luma at an integer position and bilinear luma at a fractional position (GPU sampler; outside
+    // the picture reads the edge value)
+    constexpr sampler bilin(coord::pixel, address::clamp_to_edge, filter::linear);
+    inline float YS(texture2d<float, access::sample> t, int x, int y, constant Params& p) {
+        uint2 q = uint2(clamp(x, 0, p.w - 1), clamp(y, 0, p.h - 1));
+        float4 v = t.read(q);
+        if (p.kind == 0) return v.r * 255.0;
+        return 16.0 + 219.0 * dot(v.rgb, float3(0.2126, 0.7152, 0.0722));
+    }
+    inline float YB(texture2d<float, access::sample> t, float x, float y, constant Params& p) {
+        float4 v = t.sample(bilin, float2(x + 0.5, y + 0.5));
+        if (p.kind == 0) return v.r * 255.0;
+        return 16.0 + 219.0 * dot(v.rgb, float3(0.2126, 0.7152, 0.0722));
+    }
+
+    inline bool movedAlong(texture2d<float, access::sample> pY, texture2d<float, access::sample> cY, texture2d<float, access::sample> mY,
+                           int x, int y, constant Params& p) {
+        // Mean of the two frames over 7x7 (5x5 plus one pixel around for the gradient; stored as half, like kFlags'
+        // threadgroup memory)
+        float av[7][7];
+        for (int j = 0; j < 7; j++)
+            for (int i = 0; i < 7; i++) av[j][i] = float(half(0.5 * (YS(pY, x + i - 3, y + j - 3, p) + YS(cY, x + i - 3, y + j - 3, p))));
+        float jxx = 0, jyy = 0, jxy = 0;
+        for (int j = 1; j <= 5; j++)
+            for (int i = 1; i <= 5; i++) {
+                float gx = 0.5 * (av[j][i + 1] - av[j][i - 1]);
+                float gy = 0.5 * (av[j + 1][i] - av[j - 1][i]);
+                jxx += gx * gx;
+                jyy += gy * gy;
+                jxy += gx * gy;
+            }
+        float th = 0.5 * atan2(2.0 * jxy, jxx - jyy);
+        float2 n = float2(cos(th), sin(th));
+        float mw[9];
+        for (int j = -1; j <= 1; j++)
+            for (int i = -1; i <= 1; i++) mw[(j + 1) * 3 + i + 1] = YS(mY, x + i, y + j, p);
+        float m0 = mw[4], t = float(p.tS);
+        for (int k = 2 * p.consMin; k <= 2 * p.consR; k++) {
+            for (int sign = -1; sign <= 1; sign += 2) {
+                float2 a = 0.5 * float(sign * k) * n;
+                if (abs(m0 - YB(pY, float(x) - a.x, float(y) - a.y, p)) > t || abs(m0 - YB(cY, float(x) + a.x, float(y) + a.y, p)) > t)
+                    continue;
+                float eP = 0, eC = 0, eF = 0, eB = 0;
+                for (int j = -1; j <= 1; j++)
+                    for (int i = -1; i <= 1; i++) {
+                        float mv = mw[(j + 1) * 3 + i + 1];
+                        float xi = float(x + i), yj = float(y + j);
+                        eP += abs(mv - YB(pY, xi - a.x, yj - a.y, p));
+                        eC += abs(mv - YB(cY, xi + a.x, yj + a.y, p));
+                        // The other way too: this pixel's P pattern must be in M at x+a, its C pattern in M at x-a
+                        eF += abs(YS(pY, x + i, y + j, p) - YB(mY, xi + a.x, yj + a.y, p));
+                        eB += abs(YS(cY, x + i, y + j, p) - YB(mY, xi - a.x, yj - a.y, p));
+                    }
+                if (eP <= 9.0 * t && eC <= 9.0 * t && eF <= 9.0 * t && eB <= 9.0 * t) return true;
+            }
+        }
+        return false;
+    }
+
     // 1: flags per pixel (1 = static textured pixel candidate, 2 = subtitle-change letter pixel, 4 = nearly the same in
-    // both frames). The 5x5 range is computed horizontally first, then vertically; 3x3 sums read precomputed per-pixel
-    // values to cut down reads
+    // both frames, 64 = moving repeated pattern). The 5x5 range is computed horizontally first, then vertically; 3x3
+    // sums read precomputed per-pixel values to cut down reads
     kernel void kFlags(texture2d<float, access::read> pY [[texture(0)]],
                        texture2d<float, access::read> pC [[texture(1)]],
                        texture2d<float, access::read> cY [[texture(2)]],
@@ -336,8 +497,10 @@ public final class StaticFixGPU {
                        texture2d<float, access::read> mYr [[texture(6)]],
                        texture2d<float, access::read> mCr [[texture(7)]],
                        constant Params& p [[buffer(0)]],
+                       device atomic_uint* counters [[buffer(1)]],
                        constant Mk* mk [[buffer(2)]],
                        constant Mk* tx [[buffer(4)]],
+                       device uint* repList [[buffer(5)]],
                        uint2 gid [[thread_position_in_grid]],
                        uint2 lid [[thread_position_in_threadgroup]],
                        uint2 tgid [[threadgroup_position_in_grid]]) {
@@ -478,8 +641,113 @@ public final class StaticFixGPU {
                 }
             range = float(x3 - n3);
         }
-        if (range >= float(p.structMin) && (still || textStatic) && !ppMoved) f |= 1;
+        if (range >= float(p.structMin) && (still || textStatic) && !ppMoved) {
+            // Moving repeated pattern (railing bars, double road lines): when a pattern repeated like railing bars moves
+            // by its period, the two real frames are the same there by chance and pass the static check above. Replacing
+            // the in-between pixel with the mean of the two (where a bar used to be) punched dotted holes between the bars
+            // the interpolation had drawn half a period away (the shift varies a little from place to place, so only
+            // scattered pixels matched). Two real frames alone cannot tell "static" from "moved by one period", but the
+            // interpolation knows the motion from the larger picture around and draws the pixel moved halfway.
+            // So when M differs from the mean of the two by more than tS and another motion explains M (movedAlong), the
+            // pixel is not static (64). Pixels where background passed over static text and the engine dragged the text
+            // along are not explained that way (two layers, only one frame matching, or the text not where it moved to).
+            // Here the pixel stays static, and if M differs from the mean of the two by more than tS it goes into the list
+            // to search (the search is in kRep)
+            f |= 1;
+            if (p.consR > 0 && abs(Y(mYr, x, y, p) - a0) > float(p.tS)) {
+                uint i = atomic_fetch_add_explicit(&counters[7], 1u, memory_order_relaxed);
+                if (i < uint(p.repCap)) repList[i] = uint(x) | (uint(y) << 16);
+            }
+        }
         flags.write(uint4(f & keep, 0, 0, 0), gid);
+    }
+
+    // Moving repeated patterns: the number of kRep threadgroups (64 pixels each) from the count kFlags gathered
+    kernel void kRepArgs(constant Params& p [[buffer(0)]],
+                         device atomic_uint* counters [[buffer(1)]],
+                         device uint* args [[buffer(6)]]) {
+        uint n = min(atomic_load_explicit(&counters[7], memory_order_relaxed), uint(p.repCap));
+        args[0] = (n + 63) / 64;
+        args[1] = 1;
+        args[2] = 1;
+    }
+
+    // Moving repeated patterns: for each listed pixel (a static candidate whose M differs from the mean of the two frames
+    // by more than tS), if movedAlong holds, drop it from the static pixels (1) and set 64 (kBlend then does no static
+    // repair there)
+    kernel void kRep(texture2d<float, access::sample> pY [[texture(0)]],
+                     texture2d<float, access::sample> cY [[texture(1)]],
+                     texture2d<float, access::sample> mY [[texture(2)]],
+                     texture2d<uint, access::read_write> flags [[texture(3)]],
+                     constant Params& p [[buffer(0)]],
+                     device atomic_uint* counters [[buffer(1)]],
+                     device const uint* repList [[buffer(5)]],
+                     uint gi [[thread_position_in_grid]]) {
+        uint n = min(atomic_load_explicit(&counters[7], memory_order_relaxed), uint(p.repCap));
+        if (gi >= n) return;
+        uint v = repList[gi];
+        int x = int(v & 0xffffu), y = int(v >> 16);
+        if (!movedAlong(pY, cY, mY, x, y, p)) return;
+        uint2 q = uint2(x, y);
+        uint f = flags.read(q).r;
+        flags.write(uint4((f & ~1u) | 64u, 0, 0, 0), q);
+        atomic_fetch_add_explicit(&counters[8], 1u, memory_order_relaxed);
+    }
+
+    // Chroma (Cb and Cr, 0 to 1) at a fractional chroma-plane position (x, y), bilinear
+    inline float2 Cbil(texture2d<float, access::read> t, float x, float y, constant Params& p) {
+        int cw = p.w / 2, chh = p.h / 2;
+        float fx = floor(x), fy = floor(y);
+        int ix = int(fx), iy = int(fy);
+        float u = x - fx, v = y - fy;
+        uint2 q00 = uint2(clamp(ix, 0, cw - 1), clamp(iy, 0, chh - 1)), q10 = uint2(clamp(ix + 1, 0, cw - 1), clamp(iy, 0, chh - 1));
+        uint2 q01 = uint2(clamp(ix, 0, cw - 1), clamp(iy + 1, 0, chh - 1)), q11 = uint2(clamp(ix + 1, 0, cw - 1), clamp(iy + 1, 0, chh - 1));
+        return mix(mix(t.read(q00).rg, t.read(q10).rg, u), mix(t.read(q01).rg, t.read(q11).rg, u), v);
+    }
+
+    // Top and bottom edge rows: Apple's low-latency interpolation (1920x1080) reads outside the top and bottom of the
+    // picture as 0 (luma 0, chroma 0 = green) when it makes the in-between frame. Even with two identical frames the
+    // bottom two luma rows come out 13 to 19 darker and the bottom chroma row is pulled toward 0 (a green line), and with
+    // vertical motion the rows that come in from or go out past the edge (half the shift) are mixed with 0. Left and
+    // right edges and 1280x720 are clean, and the values in the padding rows of our buffers make no difference. The
+    // in-between content of those rows lies in P moved halfway (P(x-a)) or C moved back halfway (C(x+a)), whichever is
+    // inside the picture, so it is filled from there (their mean when both are inside). a is half the edge band motion
+    // MidFixer measured per horizontal segment (linear between segment centers). Rows filled: in the top band |a.y|
+    // rounded up, in the bottom band 2 more (rows that break even without motion)
+    kernel void kEdge(texture2d<float, access::read> pY [[texture(0)]],
+                      texture2d<float, access::read> pC [[texture(1)]],
+                      texture2d<float, access::read> cY [[texture(2)]],
+                      texture2d<float, access::read> cC [[texture(3)]],
+                      texture2d<float, access::read_write> mY [[texture(4)]],
+                      texture2d<float, access::read_write> mC [[texture(5)]],
+                      constant Params& p [[buffer(0)]],
+                      device atomic_uint* counters [[buffer(1)]],
+                      constant Eg* eg [[buffer(7)]],
+                      uint3 gid [[thread_position_in_grid]]) {
+        int x = int(gid.x), r = int(gid.y), e = int(gid.z);  // e: 0 = top band, 1 = bottom band
+        if (x >= p.w || r >= p.h / 2) return;
+        int y = e == 0 ? r : p.h - 1 - r;
+        float fs = (float(x) + 0.5) / float(p.edgeSegW) - 0.5;
+        int s0 = clamp(int(floor(fs)), 0, p.edgeSegN - 1), s1 = min(s0 + 1, p.edgeSegN - 1);
+        float u = clamp(fs - float(s0), 0.0, 1.0);
+        Eg g0 = eg[e * p.edgeSegN + s0], g1 = eg[e * p.edgeSegN + s1];
+        float2 a = 0.5 * mix(float2(g0.dx, g0.dy), float2(g1.dx, g1.dy), u);
+        int nb = int(ceil(abs(a.y) - 0.001)) + (e == 1 ? 2 : 0);
+        if (r >= nb) return;
+        float yp = float(y) - a.y, yc = float(y) + a.y;
+        bool inP = yp >= 0.0 && yp <= float(p.h - 1), inC = yc >= 0.0 && yc <= float(p.h - 1);
+        if (!inP && !inC) return;
+        float wP = inP ? (inC ? 0.5 : 1.0) : 0.0, wC = 1.0 - wP;
+        float m0 = mY.read(uint2(x, y)).r * 255.0;
+        float v = wP * Ybil(pY, float(x) - a.x, yp, p) + wC * Ybil(cY, float(x) + a.x, yc, p);
+        mY.write(float4(v / 255.0, 0, 0, 1), uint2(x, y));
+        if (abs(v - m0) > float(p.countMin)) atomic_fetch_add_explicit(&counters[9], 1u, memory_order_relaxed);
+        // Chroma plane: the pixel at an even column and even row fills the one chroma sample of its 2x2 (the chroma plane
+        // is half size, so the shift is half too)
+        if ((x & 1) != 0 || (y & 1) != 0) return;
+        float cx = float(x / 2), cy = float(y / 2);
+        float2 cv = wP * Cbil(pC, cx - 0.5 * a.x, cy - 0.5 * a.y, p) + wC * Cbil(cC, cx + 0.5 * a.x, cy + 0.5 * a.y, p);
+        mC.write(float4(cv, 0, 1), uint2(x / 2, y / 2));
     }
 
     // Is a pixel of text fixed to the screen (static textured pixel) at q or 2 pixels away horizontally or vertically
@@ -567,7 +835,7 @@ public final class StaticFixGPU {
             // During a pan, pixels within 4 pixels of static text (many static textured pixels in 9x9) that are nearly
             // the same in both frames also count as static. Flat areas such as the inside of an icon have no texture and
             // are not static; a moved picture that matched there by chance stamped fragments of the icon outline
-            bool wantS = (f0 & 4u) != 0 && cnt >= p.densMin && (near || p.useT != 0);
+            bool wantS = (f0 & 4u) != 0 && (f0 & 64u) == 0 && cnt >= p.densMin && (near || p.useT != 0);
             if (wantS || sw || p.useT != 0) {
                 float4 m = mY.read(gid);
                 float4 P = pY.read(gid), C = cY.read(gid);
