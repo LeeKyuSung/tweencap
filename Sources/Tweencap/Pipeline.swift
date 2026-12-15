@@ -63,6 +63,9 @@ final class Pipeline: @unchecked Sendable {
         var fixMarks = 0
         var fixTexts = 0
         var fixSwitch = 0
+        /// In-between frames whose top and bottom edge rows were filled since the last call (the interpolation spoils them
+        /// at 1080 rows, so this is done whether or not the repair [M] is on)
+        var fixEdges = 0
         /// Since the last call: in-between frames that were shown later than their time because they were made late,
         /// and frames skipped while catching up on a backlog
         var lateShown = 0
@@ -256,6 +259,7 @@ final class Pipeline: @unchecked Sendable {
             counters.fixMarks = 0
             counters.fixTexts = 0
             counters.fixSwitch = 0
+            counters.fixEdges = 0
             counters.lateShown = 0
             counters.catchUps = 0
             return s
@@ -348,10 +352,18 @@ final class Pipeline: @unchecked Sendable {
                     interpErrorStreak = 0
                     var midBuf = r.interpolated
                     var detail = interp.width < w ? OutFrame.Detail(aFull: p.full, bFull: full, aLow: p.low, bLow: low) : nil
+                    // Top and bottom edge rows: a defect of the interpolation engine at 1080 rows, so they are filled whether
+                    // or not the repair [M] is on. With the per-pixel repair on, applyPixel does it first in the same GPU
+                    // command; otherwise it is done here on its own
+                    var edgeFilled = false
+                    if plan == nil {
+                        edgeFilled = fixr.fillEdges(previous: p.low, current: low, mid: r.interpolated).pxEdge > 0
+                    }
                     // Repair: at a scene cut show the previous real frame (source resolution); if text broke, repair it
                     if fixOn {
                         let (out, rep) = plan.map { fixr.applyPixel($0, previous: p.low, current: low, mid: r.interpolated) }
                             ?? fixr.fix(previous: p.low, current: low, mid: r.interpolated)
+                        if rep.pxEdge > 0 { edgeFilled = true }
                         switch rep.action {
                         case .cut:
                             midBuf = p.full
@@ -371,6 +383,7 @@ final class Pipeline: @unchecked Sendable {
                             break
                         }
                     }
+                    if edgeFilled { lock.withLock { counters.fixEdges += 1 } }
                     let now = CACurrentMediaTime()  // include the repair time in the delay
                     let midTime = (p.time + t) / 2
                     // Measure the delay only at 30 fps spacing (25 to 42 ms). Following longer gaps when the game hitches

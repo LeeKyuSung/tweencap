@@ -606,12 +606,13 @@ final class AppModel: ObservableObject {
             ? loc("scene cuts \(s.fixCuts) · text \(s.fixPixels) (pans \(s.fixTrans) · markers \(s.fixMarks) · moving text \(s.fixTexts) · subtitle changes \(s.fixSwitch))",
                   "장면 전환 \(s.fixCuts) · 글자 \(s.fixPixels)(화면 이동 \(s.fixTrans) · 표시 \(s.fixMarks) · 글자 이동 \(s.fixTexts) · 자막 바뀜 \(s.fixSwitch))")
             : off
+        let edges = loc(" · edge rows \(s.fixEdges)", " · 가장자리 줄 \(s.fixEdges)")
         if L10n.korean {
             statsText = """
             입력  \(sourceName) · \(s.sourceSize) · \(f1(inHz))Hz · 고유 \(f1(uniq))fps
             보간  \(fgEnabled ? s.interpSize : off) · \(ms(s.interpP50)) (95% \(ms(s.interpP95))) · 지연 \(ms(s.delay))\(errors)
             화면  \(f1(outReal + outMid))fps (진짜 \(f1(outReal)) + 사이 \(f1(outMid))) · 늦은 사이 \(s.lateMids) · 버림 \(s.drops)
-            고침  \(fixes)
+            고침  \(fixes)\(edges)
             OBS  \(syText)
             \(s.status.isEmpty ? " " : s.status)
             [스페이스] 보간 · [D] 선명 합성 · [M] 사이 고침 · [S] OBS 내보내기 · [F] 전체 화면 · [H] 설정 · [I] 정보 · [P] fps · [O] 파일
@@ -621,7 +622,7 @@ final class AppModel: ObservableObject {
             Input   \(sourceName) · \(s.sourceSize) · \(f1(inHz)) Hz · unique \(f1(uniq)) fps
             Interp  \(fgEnabled ? s.interpSize : off) · \(ms(s.interpP50)) (p95 \(ms(s.interpP95))) · delay \(ms(s.delay))\(errors)
             Window  \(f1(outReal + outMid)) fps (real \(f1(outReal)) + in-between \(f1(outMid))) · late \(s.lateMids) · dropped \(s.drops)
-            Repair  \(fixes)
+            Repair  \(fixes)\(edges)
             OBS     \(syText)
             \(s.status.isEmpty ? " " : s.status)
             [Space] interpolation · [D] detail · [M] repair · [S] OBS output · [F] full screen · [H] settings · [I] info · [P] fps · [O] file
@@ -645,7 +646,7 @@ final class AppModel: ObservableObject {
                 "syphon": syphon != nil, "syphon_fps": syFps, "syphon_clients": sy?.hasClients ?? false,
                 "interp_errors": s.interpErrors, "mach_ports": machPortCount(),
                 "midfix": midFixEnabled, "fix_cut": s.fixCuts, "fix_px": s.fixPixels, "fix_trans": s.fixTrans,
-                "fix_mark": s.fixMarks, "fix_text": s.fixTexts, "fix_sw": s.fixSwitch,
+                "fix_mark": s.fixMarks, "fix_text": s.fixTexts, "fix_sw": s.fixSwitch, "fix_edge": s.fixEdges,
             ]
             if let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) {
                 h.write(data)

@@ -221,17 +221,15 @@ public final class MidFixer {
         /// At least this share of a blob's text pixels must be vertical-stroke pixels (outline left and right), and at
         /// least this share horizontal-stroke pixels (outline above and below)
         public var txStrokeMix = 0.3
-        /// Top and bottom edge rows (StaticFixGPU kEdge): Apple's low-latency interpolation reads outside the top and
-        /// bottom of the picture as 0 (green) at 1080 rows, so the edge rows of the in-between frame come out dark and
-        /// green. They are filled from the real frames, moved by the motion of the edge band. 420v only.
-        /// The motion is measured per edgeSegW-pixel-wide segment from changed textured points (at least edgeMinPoints;
-        /// when there are more, edgeMaxPoints spread evenly) in the band 32 to 64 pixels in from the edge: widely at 1/8
-        /// size within ±edgeRange/8, then refined by ±2 at 1/4 and full size (edgeMotion)
+        /// Top and bottom edge rows (StaticFixGPU kEdge*): Apple's low-latency interpolation spoils the top and bottom
+        /// rows at heights that are not a multiple of 16 (1080): about 1.5 times the vertical half motion on both sides,
+        /// and the bottom two rows always (near the edge its motion falls toward 0, so the real frames are mixed moved too
+        /// little, and where it read outside the picture as 0 the rows come out dark and green). Those rows are filled
+        /// from the real frames, moved by the motion measured in the intact bands of the in-between frame further in (the
+        /// motion the engine drew, so static HUD and black bars stay in place). 420v and 420f only. It is an engine defect,
+        /// so it is kept apart from the rest of the repair and also runs when that is off (fillEdges)
         public var edgeFill = true
-        public var edgeSegW = 128
-        public var edgeRange = 48
-        public var edgeMinPoints = 12
-        public var edgeMaxPoints = 64
+        public var edge = StaticFixGPU.EdgeOptions()
         public init() {}
     }
 
@@ -793,8 +791,6 @@ public final class MidFixer {
         fileprivate var markers: [StaticFixGPU.Marker] = []
         /// Moving text rows (previous-frame box and shift)
         fileprivate var texts: [StaticFixGPU.Marker] = []
-        /// Top and bottom edge band motion: top band segments, then bottom band segments
-        fileprivate var edges: [StaticFixGPU.EdgeSeg] = []
         /// Measurements of the CPU checks only (the GPU's px_* fields are 0)
         public var report: Report { rep }
     }
@@ -827,7 +823,6 @@ public final class MidFixer {
         var cut = false
         var markers: [StaticFixGPU.Marker] = []
         var texts: [StaticFixGPU.Marker] = []
-        var edges: [StaticFixGPU.EdgeSeg] = []
         let t0 = CFAbsoluteTimeGetCurrent()
         let ok: Bool? = Self.withPlanes(p, write: false) { pp in
             Self.withPlanes(c, write: false) { cp in
@@ -840,13 +835,6 @@ public final class MidFixer {
                 }
                 guard options.subtitle else { return true }
                 prm.kind = pp.kind == .yuv420 ? 0 : 1
-                if options.edgeFill, pp.kind == .yuv420, let ps = pInfo.small, let cs = cInfo.small {
-                    edges = edgeMotion(ps, cs, pp, cp)
-                    prm.edgeSegW = Int32(options.edgeSegW)
-                    let half = edges.count / 2
-                    rep.edgeTop = edges.prefix(half).map { (abs(Int($0.dy)) + 1) / 2 }.max() ?? 0
-                    rep.edgeBot = (edges.suffix(half).map { (abs(Int($0.dy)) + 1) / 2 }.max() ?? 0) + 2
-                }
                 prm.txY = Int32(options.txY)
                 prm.txOutY = Int32(options.txOutY)
                 if let ps = pInfo.small, let cs = cInfo.small {
@@ -906,7 +894,6 @@ public final class MidFixer {
         plan.prm = prm
         plan.markers = markers
         plan.texts = texts
-        plan.edges = edges
         lastTexts = (c, texts)
         if cut {
             plan.cut = true
@@ -918,14 +905,22 @@ public final class MidFixer {
         return plan
     }
 
-    /// Pixel method, GPU repair: the previous real frame at a cut, otherwise M repaired in place
+    /// Pixel method, GPU repair: the previous real frame at a cut, otherwise M repaired in place (the top and bottom edge
+    /// rows are filled too)
     public func applyPixel(_ plan: PixelPlan, previous p: CVPixelBuffer, current c: CVPixelBuffer, mid m: CVPixelBuffer) -> (output: CVPixelBuffer, report: Report) {
         var rep = plan.rep
         if plan.cut {
             rep.action = .cut
             return (p, rep)
         }
-        guard plan.go else { return (m, rep) }
+        guard plan.go else {
+            // Frames without the text repair (a MidFixer with subtitle off, such as one for smaller interpolation) still
+            // get their edge rows filled (an engine defect)
+            let e = fillEdges(previous: p, current: c, mid: m)
+            rep.edgeTop = e.edgeTop; rep.edgeBot = e.edgeBot; rep.pxEdge = e.pxEdge; rep.gpuMS = e.gpuMS; rep.kernelMS = e.kernelMS
+            if !e.note.isEmpty { rep.note = e.note }
+            return (m, rep)
+        }
         if rep.translated && options.translationRepeat {
             rep.action = .pixel
             rep.note = "pan→previous frame"
@@ -937,7 +932,7 @@ public final class MidFixer {
         }
         let t1 = CFAbsoluteTimeGetCurrent()
         guard let gpu, let n = gpu.run(previous: p, current: c, mid: m, params: plan.prm, beforePrevious: plan.pp,
-                                       markers: plan.markers, texts: plan.texts, edges: plan.edges) else {
+                                       markers: plan.markers, texts: plan.texts, edge: options.edgeFill ? options.edge : nil) else {
             rep.note = "GPU failed"
             return (m, rep)
         }
@@ -953,6 +948,8 @@ public final class MidFixer {
         rep.repTried = n.repTried
         rep.repMoving = n.repMoving
         rep.pxEdge = n.edge
+        rep.edgeTop = n.edgeTop
+        rep.edgeBot = n.edgeBot
         if n.big >= options.pixelMinChanged || (rep.switched && n.sw > 0) || n.mark >= 30 || n.text >= 30 {
             rep.action = .pixel
             rep.note = [n.stat > 0 ? "static" : nil, rep.translated ? "pan" : nil, rep.switched ? "changed" : nil, n.mark >= 30 ? "marker" : nil,
@@ -962,145 +959,32 @@ public final class MidFixer {
         return (m, rep)
     }
 
-    // MARK: - Top and bottom edge band motion
+    // MARK: - Top and bottom edge rows
 
-    /// Motion of the top and bottom edge bands per edgeSegW-pixel-wide segment (P → C, full size): top band segments,
-    /// then bottom band segments. The bands are 32 to 64 pixels in from the edge. Like the pan search (estimateShift),
-    /// only points that changed between the frames and have texture (luma difference above 6 and gradient above 16 at
-    /// quarter size) are compared: static subtitles and HUD and flat ground tell nothing about the motion (so static text
-    /// and noise do not pull it). Each point is compared both from P to C (P(x) ↔ C(x+d)) and from C to P
-    /// (C(x) ↔ P(x-d)), pairs that fall outside the picture are left out, and the choice is made on the value per point
-    /// (so motion that leaves or enters across the edge is still measured from one side). At 1/8 size ±edgeRange/8 is
-    /// searched from the center outward (a tie keeps the smaller motion), then refined by ±2 at 1/4 and full size. A
-    /// segment with fewer than edgeMinPoints changed textured points takes the median motion of the other segments of the
-    /// same band (0 if there are none)
-    private func edgeMotion(_ ps: Small, _ cs: Small, _ pp: Planes, _ cp: Planes) -> [StaticFixGPU.EdgeSeg] {
-        let w4 = ps.w, h4 = ps.h
-        let r8 = max(1, options.edgeRange / 8)
-        let sw4 = max(8, options.edgeSegW / 4)
-        guard pp.kind == .yuv420, cp.kind == .yuv420, cs.w == w4, cs.h == h4, h4 >= 4 * (10 + r8), w4 >= sw4 else { return [] }
-        let w8 = w4 / 2, h8 = h4 / 2, nSeg = (w4 + sw4 - 1) / sw4
-        let W = pp.w, H = pp.h
-        var ring8: [(Int, Int)] = [(0, 0)]
-        for ring in 1...r8 {
-            for dy in -ring...ring {
-                for dx in -ring...ring where max(abs(dx), abs(dy)) == ring { ring8.append((dx, dy)) }
-            }
+    /// Fills only the top and bottom edge rows (StaticFixGPU.runEdge). The interpolation engine spoils them, so apps call
+    /// this whether or not the rest of the repair is on: when it is off, this alone; when it is on, applyPixel does it
+    /// first in the same GPU command. Only for 420v and 420f at sizes where the engine spoils the edges
+    /// (StaticFixGPU.edgeDefect: the height is not a multiple of 16). Repairs M in place
+    public func fillEdges(previous p: CVPixelBuffer, current c: CVPixelBuffer, mid m: CVPixelBuffer) -> Report {
+        var rep = Report()
+        guard options.edgeFill else { return rep }
+        let w = CVPixelBufferGetWidth(m), h = CVPixelBufferGetHeight(m)
+        let fmt = CVPixelBufferGetPixelFormatType(m)
+        guard fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+              CVPixelBufferGetWidth(p) == w, CVPixelBufferGetHeight(p) == h, CVPixelBufferGetWidth(c) == w, CVPixelBufferGetHeight(c) == h,
+              CVPixelBufferGetPixelFormatType(p) == fmt, CVPixelBufferGetPixelFormatType(c) == fmt,
+              StaticFixGPU.edgeDefect(height: h) else { return rep }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        guard let gpu, let n = gpu.runEdge(previous: p, current: c, mid: m, edge: options.edge, countMin: options.pixel.countMin) else {
+            rep.note = "GPU failed"
+            return rep
         }
-        // 1/8 size (sums of 2x2 at quarter size)
-        var p8 = [UInt16](repeating: 0, count: w8 * h8), c8 = p8
-        ps.v.withUnsafeBufferPointer { pv in
-            cs.v.withUnsafeBufferPointer { cv in
-                for y in 0..<h8 {
-                    for x in 0..<w8 {
-                        let i = y * 2 * w4 + x * 2
-                        p8[y * w8 + x] = UInt16(pv[i]) + UInt16(pv[i + 1]) + UInt16(pv[i + w4]) + UInt16(pv[i + w4 + 1])
-                        c8[y * w8 + x] = UInt16(cv[i]) + UInt16(cv[i + 1]) + UInt16(cv[i + w4]) + UInt16(cv[i + w4 + 1])
-                    }
-                }
-            }
-        }
-        // Difference per point (x1024). Pairs outside the picture are left out; nil when there is no pair at all
-        func perPoint(_ sum: Int, _ n: Int) -> Int? { n > 0 ? sum * 1024 / n : nil }
-        var found: [(Int, Int)?] = []
-        found.reserveCapacity(nSeg * 2)
-        ps.v.withUnsafeBufferPointer { pv in
-            cs.v.withUnsafeBufferPointer { cv in
-                for edge in 0..<2 {
-                    let by4 = edge == 0 ? 8 : h4 - 16  // 8 rows at quarter size = 32 to 64 pixels in from the edge at full size
-                    for sgi in 0..<nSeg {
-                        let bx4 = max(1, sgi * sw4), ex4 = min(w4 - 1, sgi * sw4 + sw4)
-                        var pts: [(Int, Int)] = []
-                        for y in by4..<(by4 + 8) {
-                            for x in bx4..<ex4 {
-                                let i = y * w4 + x
-                                guard abs(Int(cv[i]) - Int(pv[i])) > 6 else { continue }
-                                let g = abs(Int(cv[i + 1]) - Int(cv[i - 1])) + abs(Int(cv[i + w4]) - Int(cv[i - w4]))
-                                if g > 16 { pts.append((x, y)) }
-                            }
-                        }
-                        guard pts.count >= options.edgeMinPoints else { found.append(nil); continue }
-                        // When there are many, only edgeMaxPoints spread evenly (on a road where the whole band is changed
-                        // textured points, each segment had 256 points and it took over 2 ms per in-between frame)
-                        if pts.count > options.edgeMaxPoints {
-                            let step = Double(pts.count) / Double(options.edgeMaxPoints)
-                            pts = (0..<options.edgeMaxPoints).map { pts[Int(Double($0) * step)] }
-                        }
-                        // 1/8
-                        var best = Int.max, d8 = (0, 0)
-                        for (dx, dy) in ring8 {
-                            var sum = 0, n = 0
-                            for (x, y) in pts {
-                                let x8 = x / 2, y8 = y / 2
-                                let i = y8 * w8 + x8
-                                let fx = x8 + dx, fy = y8 + dy
-                                if fx >= 0, fx < w8, fy >= 0, fy < h8 { let d = Int(p8[i]) - Int(c8[fy * w8 + fx]); sum += d < 0 ? -d : d; n += 1 }
-                                let bx = x8 - dx, by = y8 - dy
-                                if bx >= 0, bx < w8, by >= 0, by < h8 { let d = Int(c8[i]) - Int(p8[by * w8 + bx]); sum += d < 0 ? -d : d; n += 1 }
-                            }
-                            if let v = perPoint(sum, n), v < best { best = v; d8 = (dx, dy) }
-                        }
-                        // 1/4: ±2
-                        var d4 = (d8.0 * 2, d8.1 * 2), best4 = Int.max
-                        let c4 = d4
-                        for ry in -2...2 {
-                            for rx in -2...2 {
-                                let dx = c4.0 + rx, dy = c4.1 + ry
-                                var sum = 0, n = 0
-                                for (x, y) in pts {
-                                    let i = y * w4 + x
-                                    let fx = x + dx, fy = y + dy
-                                    if fx >= 0, fx < w4, fy >= 0, fy < h4 { let d = Int(pv[i]) - Int(cv[fy * w4 + fx]); sum += d < 0 ? -d : d; n += 1 }
-                                    let bx = x - dx, by = y - dy
-                                    if bx >= 0, bx < w4, by >= 0, by < h4 { let d = Int(cv[i]) - Int(pv[by * w4 + bx]); sum += d < 0 ? -d : d; n += 1 }
-                                }
-                                if let v = perPoint(sum, n), v < best4 || (v == best4 && abs(dx) + abs(dy) < abs(d4.0) + abs(d4.1)) {
-                                    best4 = v; d4 = (dx, dy)
-                                }
-                            }
-                        }
-                        // Full size: ±2 (the point is (1,1) inside its 4x4 cell)
-                        var df = (d4.0 * 4, d4.1 * 4), bestF = Int.max
-                        let cf = df
-                        for ry in -2...2 {
-                            for rx in -2...2 {
-                                let dx = cf.0 + rx, dy = cf.1 + ry
-                                var sum = 0, n = 0
-                                for (x, y) in pts {
-                                    let px = x * 4 + 1, py = y * 4 + 1
-                                    let fx = px + dx, fy = py + dy
-                                    if fx >= 0, fx < W, fy >= 0, fy < H {
-                                        let d = Int(pp.y[py * pp.yBPR + px]) - Int(cp.y[fy * cp.yBPR + fx]); sum += d < 0 ? -d : d; n += 1
-                                    }
-                                    let bx = px - dx, by = py - dy
-                                    if bx >= 0, bx < W, by >= 0, by < H {
-                                        let d = Int(cp.y[py * cp.yBPR + px]) - Int(pp.y[by * pp.yBPR + bx]); sum += d < 0 ? -d : d; n += 1
-                                    }
-                                }
-                                if let v = perPoint(sum, n), v < bestF || (v == bestF && abs(dx) + abs(dy) < abs(df.0) + abs(df.1)) {
-                                    bestF = v; df = (dx, dy)
-                                }
-                            }
-                        }
-                        found.append(df)
-                    }
-                }
-            }
-        }
-        // Segments with too few points: the median motion of the other segments of the same band (0 if there are none)
-        var out: [StaticFixGPU.EdgeSeg] = []
-        out.reserveCapacity(nSeg * 2)
-        for edge in 0..<2 {
-            let seg = found[(edge * nSeg)..<(edge * nSeg + nSeg)]
-            let xs = seg.compactMap { $0?.0 }.sorted(), ys = seg.compactMap { $0?.1 }.sorted()
-            let fill = xs.isEmpty ? (0, 0) : (xs[xs.count / 2], ys[ys.count / 2])
-            for f in seg { let d = f ?? fill; out.append(StaticFixGPU.EdgeSeg(dx: d.0, dy: d.1)) }
-        }
-        if Self.edgeLog {
-            let t = found.enumerated().map { i, f in (i == nSeg ? "| " : "") + (f.map { "\($0.0),\($0.1)" } ?? "*") }.joined(separator: " ")
-            FileHandle.standardError.write("edge \(t)\n".data(using: .utf8)!)
-        }
-        return out
+        rep.gpuMS = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        rep.kernelMS = n.kernelMS
+        rep.pxEdge = n.edge
+        rep.edgeTop = n.edgeTop
+        rep.edgeBot = n.edgeBot
+        return rep
     }
 
     // MARK: - Moving markers (cyan blobs)
@@ -1174,9 +1058,6 @@ public final class MidFixer {
     static let markerLog = ProcessInfo.processInfo.environment["FG_MK_LOG"] != nil
     /// FG_TX_LOG=1 writes the text row blobs and pairing values of every in-between frame to standard error (for testing)
     static let textLog = ProcessInfo.processInfo.environment["FG_TX_LOG"] != nil
-    /// FG_EDGE_LOG=1 writes the per-segment motion of the top and bottom edge bands of every in-between frame to standard
-    /// error (segments that took the median for too few points show as *) (for testing)
-    static let edgeLog = ProcessInfo.processInfo.environment["FG_EDGE_LOG"] != nil
 
     /// Pairs the cyan blobs of the two frames → markers for the GPU (full size)
     private func pairMarkers(_ pt: TealMap, _ ct: TealMap) -> [StaticFixGPU.Marker] {

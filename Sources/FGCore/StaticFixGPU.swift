@@ -30,9 +30,12 @@ import Metal
 /// - Moving repeated patterns: static candidates whose in-between pixel is explained by another motion (across the
 ///   pattern's grain) are left out of the static pixels (railing bars or double road lines moving by one pattern period
 ///   matched in both real frames by chance; kRep turns kFlags bit 1 into 64).
-/// - Top and bottom edge rows (kEdge): the edge rows Apple's low-latency interpolation spoils at 1080 rows (it reads
-///   outside the top and bottom of the picture as 0) are filled from the real frames, moved by the edge band motion
-///   MidFixer measured (a green line at the bottom).
+/// - Top and bottom edge rows (kEdge*): Apple's low-latency interpolation spoils the top and bottom rows at heights that
+///   are not a multiple of 16 (1080): near the edge its motion falls toward 0, so the real frames are mixed moved too
+///   little, and where it read outside the picture as 0 the rows come out dark and green (the bottom two rows even
+///   without motion). They are filled from the real frames, moved by the motion the engine drew in the intact bands of M
+///   further in (compared per band on the same rows, fitted with a line that grows toward the edge, interpolated per
+///   pixel). This runs whether or not the rest of the repair is on (runEdge).
 public final class StaticFixGPU {
     /// Same layout as the shader (4 bytes per Int32 and Float)
     public struct Params: Sendable {
@@ -74,8 +77,30 @@ public final class StaticFixGPU {
         /// is searched across the pattern's grain from consMin to consR pixels in half-pixel steps (shift 2a between the
         /// real frames). consR 0 turns the search off
         public var consR: Int32 = 24, consMin: Int32 = 2
-        /// Top and bottom edge rows (kEdge): on (run sets it), horizontal segment width and count (one EdgeSeg per segment)
+        /// Top and bottom edge rows (kEdge*): on, and the settings run and runEdge fill in from EdgeOptions and the size
+        /// (setupEdge; see the kEdge* shader comments). Segment width and count, wide-search range of the half motion
+        /// (quarter-size pixels), band height and count (band starts in edgeBands), quarter-size rows read, rows read from
+        /// the edge (K), bottom rows that always break, the most rows that can be filled
         public var useEdge: Int32 = 0, edgeSegW: Int32 = 128, edgeSegN: Int32 = 0
+        public var edgeR4x: Int32 = 16, edgeR4y: Int32 = 16, edgeBandH: Int32 = 16, edgeNBand: Int32 = 0
+        public var edgeH4: Int32 = 0, edgeK: Int32 = 0, edgeBot: Int32 = 2, edgeNMax: Int32 = 0
+        /// Damage tail (times the half motion), small-motion bias, quarter-size moving-pixel threshold, static weight 1 and 0
+        /// thresholds, static-source texture threshold, perspective slope limit and band distance for slopes, excess cap and
+        /// trust threshold, share of moving pixels for a known band, rows over which a source ramps in at the edge
+        public var edgeKT: Float = 1.5, edgeLambda: Float = 0.05, edgeTau4: Float = 2.5, edgeTau: Float = 3, edgeTauHi: Float = 6, edgeTex: Float = 16
+        public var edgeGMax: Float = 0.25, edgeGSep: Float = 24, edgeCap: Float = 10, edgeSup: Float = 1, edgeMinFrac: Float = 0.25, edgeRamp: Float = 3
+        /// Evidence against a move (shader eWst): the moved side disagreeing this many times (low to high) more than the
+        /// in-place side moves the weight toward static
+        public var edgeRatioLo: Float = 4, edgeRatioHi: Float = 6
+        /// Threshold of the pull toward 0 (chroma) left by reading outside the picture
+        public var edgeDetC: Float = 8
+        /// Cells around a hypothesis, chroma rows the pull may skip, and the switches: perspective, median of three segments,
+        /// pull detection, static-source check
+        public var edgeTol4: Int32 = 1, edgeDetGap: Int32 = 6, edgePersp: Int32 = 1, edgeMed: Int32 = 1, edgeDet: Int32 = 1, edgeSrcChk: Int32 = 1
+        /// Hypothesis choice: damage penalty, band-weighted mean, evidence from damaged bands
+        public var edgeDam: Int32 = 1, edgeWMean: Int32 = 1, edgeTail: Int32 = 1
+        /// Static weight: include the window outside the picture (edge row only), use evidence against the move
+        public var edgeSOut: Int32 = 1, edgeRefute: Int32 = 1
         /// Size of the list of pixels to search for moving repeated patterns (run sets it)
         public var repCap: Int32 = 0
         public init() {}
@@ -98,21 +123,83 @@ public final class StaticFixGPU {
             self.ix0 = Int32(ix0)
         }
     }
-    /// Motion of one segment of the top or bottom edge band (P → C, full-size pixels). MidFixer measures it
-    public struct EdgeSeg: Sendable {
-        public var dx: Int32, dy: Int32
-        public init(dx: Int, dy: Int) { self.dx = Int32(dx); self.dy = Int32(dy) }
+    /// Settings of the top and bottom edge row fill (MidFixer.Options.edge)
+    public struct EdgeOptions: Sendable {
+        /// Horizontal segment width (pixels, rounded up to a multiple of 8, 32 to 128). A motion line is fitted per
+        /// segment, and per pixel the motion is interpolated linearly between segment centers
+        public var segW = 128
+        /// Range of the motion searched (P → C, pixels, up to 128): ±rangeX across, ±rangeY up and down. Searched at
+        /// quarter size in steps of 8 pixels (4 pixels of half motion), then refined at full size by ±2 pixels of half
+        /// motion in 0.5 steps
+        public var rangeX = 128, rangeY = 128
+        /// Damage tail = bandK times the half motion (2 more rows at the bottom). A band is compared for a motion only
+        /// when it starts further in than that, and that many rows are filled. Where the engine's motion follows too
+        /// little, the tail reaches about 1.5 times the half motion
+        public var bandK: Float = 1.5
+        /// Bias toward small motion: lambda is added to the per-pixel difference per pixel of half motion (|x|+|y|). On
+        /// flat areas (black bars, white walls) every motion differs by less than 1 per pixel, and a large motion could
+        /// win by chance
+        public var lambda: Float = 0.05
+        /// Perspective (a motion line through the bands that grows per row), median of three segments, filling as far as
+        /// the trace of reading outside the picture as 0 goes (chroma pulled toward 0), and that trace's threshold
+        public var perspective = true, median = true, detect = true
+        public var detectPull: Float = 8
+        /// Choosing the hypothesis. damage: when the bands a hypothesis calls damaged (start < 1.5|vertical half motion|
+        /// + bottom rows) fit better (median of their lowest scores) than the intact bands fit the hypothesis (median of
+        /// their scores there), the difference is added (up to the cap). With a real fast motion the damaged bands fit
+        /// no motion well; a false hypothesis that one or two far bands match by chance is the reverse.
+        /// weighted: each band's excess is averaged with the band's weight (mean of its wide-search scores - lowest, that
+        /// is, how well it tells motions apart). Damaged bands score high for any motion, so their small excess would
+        /// back a small hypothesis, and a clean far band's large objection would be cut by the cap and divided by the
+        /// number of bands.
+        /// tail: bands a hypothesis calls damaged are evidence against it too. The engine moves content too little in
+        /// the tail (between 0 and the hypothesis), so a damaged band should match a motion in that range or nothing
+        /// well. When its best score in that range is Params.edgeRatioLo to edgeRatioHi times its overall best score
+        /// (at least edgeTau), the excess (up to the cap, times the band's weight) is divided by the intact bands'
+        /// weight and added. Damaged bands never back a hypothesis (they are not in the divisor). Without it, near bands
+        /// that matched a small motion almost exactly were set aside as damaged, and a large motion that far bands
+        /// matched by chance won
+        public var damage = true, weighted = true, tail = true
+        /// Static weight. outWindow: the 3x3 windows around a pixel include the window outside the picture (edge row
+        /// only). Every 3x3 window of the last row includes the next row, so a one-row static band (what is left of a
+        /// letterbox bar while it shrinks) was pulled into motion by the next row, where the bar's border moves.
+        /// refute: use evidence that the moved value is wrong. With two sources, their disagreement; with one, the
+        /// position one more step along (P(x-2a) against C(x) in place, or the reverse). When the moved side disagrees
+        /// Params.edgeRatioLo to edgeRatioHi times more than the in-place side, the pixel goes toward static. Rows at a
+        /// band border have a P-C difference of about 4.5 from blur and were otherwise half mixed with the bright
+        /// content above the band
+        public var outWindow = true, refute = true
+        /// Static-source check: a source position that is static but not explained by the motion (static texture, or
+        /// different from the same frame one more step along: HUD, minimap) is not used (shader eWin)
+        public var sourceCheck = true
+        public init() {}
     }
-    /// The most rows the edge fill handles (top band |dy|/2, bottom band |dy|/2 + 2; MidFixer.edgeRange 48 plus 10 pixels
-    /// of refinement gives up to 58 pixels)
-    public static let edgeMaxRows = 32
+    /// Start (distance from the edge) and height of the compared bands
+    static let edgeBands: [Int32] = [8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 100]
+    static let edgeBandH = 16
+
+    /// Does the interpolation spoil the top and bottom rows at this size: when the height is not a multiple of 16
+    /// (1080 is spoiled, 720 is clean; the low-latency interpolation accepted only these two sizes when measured, so
+    /// other sizes follow this rule, assuming the engine pads to a multiple of 16 inside)
+    public static func edgeDefect(height: Int) -> Bool { height % 16 != 0 }
+    /// Luma rows at the bottom that break even without motion (1080: the bottom two rows -18 and -12, the bottom chroma
+    /// row 110/140 → 98/125)
+    public static let edgeBotRows = 2
+
+    /// Result of one edge segment (full size): half motion a at the edge row (half the P → C motion, from the segment
+    /// line), the chosen hypothesis's score (infinite for an unknown segment), and the most rows filled in its columns
+    public struct EdgeSegResult: Sendable {
+        public var ax: Float, ay: Float, cost: Float, rows: Int
+    }
     public static let maxMarkers = 16
     public static let maxTexts = 8
 
     /// Changed pixels (luma changed by more than countMin): the static, pan and change shares and the total
     public struct Counts {
-        /// Luma pixels changed by the top and bottom edge row fill
-        public var edge = 0
+        /// Top and bottom edge row fill: luma pixels changed, the most rows filled in the top and in the bottom band, and
+        /// the per-segment results (top band segments, then bottom band)
+        public var edge = 0, edgeTop = 0, edgeBot = 0
+        public var edgeSegs: [EdgeSegResult] = []
         public var stat = 0, trans = 0, sw = 0, total = 0, big = 0
         /// Pixels whose luma moving-marker repair changed by more than countMin (drawing and ghost erasing)
         public var mark = 0
@@ -131,7 +218,17 @@ public final class StaticFixGPU {
     private let blendPS: MTLComputePipelineState
     private let markPS: MTLComputePipelineState
     private let textPS: MTLComputePipelineState
-    private let edgePS: MTLComputePipelineState
+    private let edgeDownPS: MTLComputePipelineState
+    private let edgeStatPS: MTLComputePipelineState
+    private let edgeVolPS: MTLComputePipelineState
+    private let edgeSelectPS: MTLComputePipelineState
+    private let edgeFinePS: MTLComputePipelineState
+    private let edgeLinePS: MTLComputePipelineState
+    private let edgeMotionPS: MTLComputePipelineState
+    private let edgeChromaPS: MTLComputePipelineState
+    private let edgeExtPS: MTLComputePipelineState
+    private let edgeRowsPS: MTLComputePipelineState
+    private let edgeFillPS: MTLComputePipelineState
     private let repArgsPS: MTLComputePipelineState
     private let repPS: MTLComputePipelineState
     /// Moving repeated patterns: the list of pixels to search that kFlags gathers (x | y << 16), and the threadgroup
@@ -141,6 +238,22 @@ public final class StaticFixGPU {
     private var cache: CVMetalTextureCache?
     private var flags: MTLTexture?
     private let counters: MTLBuffer
+    /// Edge row fill: quarter-size luma of the top and bottom bands (P top, P bottom, C top, C bottom, M top, M bottom,
+    /// edgeH4 rows each), P-C difference and texture ranges of the K edge rows (rgba16f: S, P range, C range), scores
+    /// of all wide-search candidates (per edge, band and segment), band results (three float4 sets: best wide-search
+    /// value, lowest score, refined value), trusted bands per segment (bits), segment lines and hypotheses (two float4,
+    /// read by the CPU for reports), half motion per pixel (rg32f, edgeNMax rows per edge), chroma fill values and pull
+    /// (rgba32f), pull rows per chroma column, rows to fill per luma column (read by the CPU for reports)
+    private var edgeSmall: MTLTexture?
+    private var edgeStat: MTLTexture?
+    private var edgeVol: MTLBuffer?
+    private var edgeBand: MTLBuffer?
+    private var edgeSel: MTLBuffer?
+    private var edgeSeg: MTLBuffer?
+    private var edgeMotion: MTLTexture?
+    private var edgeChroma: MTLTexture?
+    private var edgeExt: MTLBuffer?
+    private var edgeRows: MTLBuffer?
 
     public init?() {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
@@ -157,7 +270,17 @@ public final class StaticFixGPU {
             blendPS = try make("kBlend")
             markPS = try make("kMark")
             textPS = try make("kTextMv")
-            edgePS = try make("kEdge")
+            edgeDownPS = try make("kEdgeDown")
+            edgeStatPS = try make("kEdgeStat")
+            edgeVolPS = try make("kEdgeVol")
+            edgeSelectPS = try make("kEdgeSelect")
+            edgeFinePS = try make("kEdgeFine")
+            edgeLinePS = try make("kEdgeLine")
+            edgeMotionPS = try make("kEdgeMotion")
+            edgeChromaPS = try make("kEdgeChroma")
+            edgeExtPS = try make("kEdgeExt")
+            edgeRowsPS = try make("kEdgeRows")
+            edgeFillPS = try make("kEdgeFill")
             repArgsPS = try make("kRepArgs")
             repPS = try make("kRep")
         } catch {
@@ -198,10 +321,183 @@ public final class StaticFixGPU {
         return flags != nil && repList != nil
     }
 
-    /// Repairs M in place. Returns nil on failure (M is then unchanged)
+    /// Prepares the edge row fill: puts the settings and size into Params and makes the band, candidate and per-pixel
+    /// buffers. false (no fill) at sizes the engine does not spoil (edgeDefect) or that are too small
+    private func setupEdge(_ prm: inout Params, _ o: EdgeOptions, w: Int, h: Int) -> Bool {
+        prm.useEdge = 0
+        guard Self.edgeDefect(height: h), w >= 256 else { return false }
+        // Threadgroup memory (kEdgeVol 36x64, kEdgeFine 16x64) limits the segment width to 128 and the half motion to 64
+        // (16 quarter-size cells)
+        let segW = min(128, max(32, (o.segW + 7) / 8 * 8))
+        let r4x = min(16, max(1, o.rangeX / 8)), r4y = min(16, max(1, o.rangeY / 8))
+        let bands = Self.edgeBands, bandH = Self.edgeBandH
+        // Most rows that can be filled: the tail (bandK times the vertical half motion range) + bottom rows + 2 rows
+        // (when the pull reaches further)
+        let nm = Int((o.bandK * Float(4 * r4y)).rounded(.up)) + Self.edgeBotRows + 2
+        // Rows read from the edge: the furthest band and the rows to fill, plus the half motion further in (multiple of 8)
+        let k = (max(Int(bands.last ?? 0) + bandH + 4 * r4y + 4, nm + 4 * r4y + 4) + 7) / 8 * 8
+        let segN = (w + segW - 1) / segW
+        // kEdgeSelect puts band pairs on 16x16 threads and bands in the bits of an int
+        guard 2 * k <= h, segN <= 64, bands.count <= 16 else { return false }
+        prm.edgeSegW = Int32(segW)
+        prm.edgeSegN = Int32(segN)
+        prm.edgeR4x = Int32(r4x)
+        prm.edgeR4y = Int32(r4y)
+        prm.edgeBandH = Int32(bandH)
+        prm.edgeNBand = Int32(bands.count)
+        prm.edgeH4 = Int32(k / 4)
+        prm.edgeK = Int32(k)
+        prm.edgeBot = Int32(Self.edgeBotRows)
+        prm.edgeNMax = Int32(nm)
+        prm.edgeKT = o.bandK
+        prm.edgeLambda = o.lambda
+        prm.edgePersp = o.perspective ? 1 : 0
+        prm.edgeMed = o.median ? 1 : 0
+        prm.edgeDet = o.detect ? 1 : 0
+        prm.edgeDetC = o.detectPull
+        prm.edgeDam = o.damage ? 1 : 0
+        prm.edgeWMean = o.weighted ? 1 : 0
+        prm.edgeTail = o.tail ? 1 : 0
+        prm.edgeSOut = o.outWindow ? 1 : 0
+        prm.edgeRefute = o.refute ? 1 : 0
+        prm.edgeSrcChk = o.sourceCheck ? 1 : 0
+        func tex(_ t: inout MTLTexture?, _ f: MTLPixelFormat, _ tw: Int, _ th: Int) -> Bool {
+            if t?.width != tw || t?.height != th || t?.pixelFormat != f {
+                let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: f, width: tw, height: th, mipmapped: false)
+                d.usage = [.shaderRead, .shaderWrite]
+                d.storageMode = .private
+                t = device.makeTexture(descriptor: d)
+            }
+            return t != nil
+        }
+        func buf(_ b: inout MTLBuffer?, _ len: Int, shared: Bool = false) -> Bool {
+            if (b?.length ?? 0) < len { b = device.makeBuffer(length: len, options: shared ? .storageModeShared : .storageModePrivate) }
+            return b != nil
+        }
+        let nAll = 2 * bands.count * segN
+        let cand = (2 * r4y + 1) * (2 * r4x + 1)
+        guard tex(&edgeSmall, .r32Float, w / 4, 6 * (k / 4)), tex(&edgeStat, .rgba16Float, w, 2 * k),
+              tex(&edgeMotion, .rg32Float, w, 2 * nm), tex(&edgeChroma, .rgba32Float, w / 2, 2 * (nm / 2)),
+              buf(&edgeVol, nAll * cand * 4), buf(&edgeBand, 3 * nAll * 16), buf(&edgeSel, 2 * segN * 4),
+              buf(&edgeSeg, 4 * segN * 16, shared: true), buf(&edgeExt, 2 * (w / 2) * 4), buf(&edgeRows, 2 * w * 4, shared: true)
+        else { return false }
+        prm.useEdge = 1
+        return true
+    }
+
+    /// Encodes the edge row fill: quarter-size bands → P-C difference and texture ranges → wide search per band →
+    /// hypothesis choice → refinement of the trusted bands → segment lines → half motion per pixel → chroma fill values
+    /// and pull → pull rows → rows to fill → fill (see the kEdge* shader comments)
+    private func encodeEdge(_ enc: MTLComputeCommandEncoder, _ prm: inout Params, pY: MTLTexture, pC: MTLTexture, cY: MTLTexture, cC: MTLTexture,
+                            mY: MTLTexture, mC: MTLTexture) {
+        guard prm.useEdge != 0, let small = edgeSmall, let stat = edgeStat, let vol = edgeVol, let band = edgeBand, let sel = edgeSel,
+              let seg = edgeSeg, let motion = edgeMotion, let chroma = edgeChroma, let ext = edgeExt, let rows = edgeRows else { return }
+        let segN = Int(prm.edgeSegN), nb = Int(prm.edgeNBand), w = Int(prm.w), k = Int(prm.edgeK), nm = Int(prm.edgeNMax)
+        var bands = Self.edgeBands
+        let t16 = MTLSize(width: 16, height: 16, depth: 1), t32 = MTLSize(width: 32, height: 1, depth: 1)
+        func g16(_ x: Int, _ y: Int, _ z: Int) -> MTLSize { MTLSize(width: (x + 15) / 16, height: (y + 15) / 16, depth: z) }
+        func g32(_ x: Int) -> MTLSize { MTLSize(width: (x + 31) / 32, height: 2, depth: 1) }
+        enc.setBytes(&prm, length: MemoryLayout<Params>.stride, index: 0)
+        enc.setBytes(&bands, length: bands.count * 4, index: 10)
+        enc.setBuffer(counters, offset: 0, index: 1)
+        enc.setBuffer(vol, offset: 0, index: 8)
+        enc.setBuffer(band, offset: 0, index: 9)
+        enc.setBuffer(sel, offset: 0, index: 11)
+        enc.setBuffer(seg, offset: 0, index: 12)
+        enc.setBuffer(ext, offset: 0, index: 13)
+        enc.setBuffer(rows, offset: 0, index: 14)
+        enc.setComputePipelineState(edgeDownPS)
+        enc.setTextures([pY, cY, mY, small], range: 0..<4)
+        enc.dispatchThreadgroups(g16(w / 4, Int(prm.edgeH4), 6), threadsPerThreadgroup: t16)
+        enc.setComputePipelineState(edgeStatPS)
+        enc.setTextures([pY, cY, stat], range: 0..<3)
+        enc.dispatchThreadgroups(g16(w, k, 2), threadsPerThreadgroup: t16)
+        enc.setComputePipelineState(edgeVolPS)
+        enc.setTexture(small, index: 0)
+        enc.dispatchThreadgroups(MTLSize(width: segN, height: nb, depth: 2), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.setComputePipelineState(edgeSelectPS)
+        enc.dispatchThreadgroups(MTLSize(width: segN, height: 2, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.setComputePipelineState(edgeFinePS)
+        enc.setTextures([pY, cY, mY, stat], range: 0..<4)
+        enc.dispatchThreadgroups(MTLSize(width: segN, height: nb, depth: 2), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.setComputePipelineState(edgeLinePS)
+        enc.dispatchThreadgroups(g32(segN), threadsPerThreadgroup: t32)
+        enc.setComputePipelineState(edgeMotionPS)
+        enc.setTexture(motion, index: 0)
+        enc.dispatchThreadgroups(g16(w, nm, 2), threadsPerThreadgroup: t16)
+        enc.setComputePipelineState(edgeChromaPS)
+        enc.setTextures([pC, cC, mC, stat, motion, chroma, pY, cY], range: 0..<8)
+        enc.dispatchThreadgroups(g16(w / 2, nm / 2, 2), threadsPerThreadgroup: t16)
+        enc.setComputePipelineState(edgeExtPS)
+        enc.setTexture(chroma, index: 0)
+        enc.dispatchThreadgroups(g32(w / 2), threadsPerThreadgroup: t32)
+        enc.setComputePipelineState(edgeRowsPS)
+        enc.setTexture(motion, index: 0)
+        enc.dispatchThreadgroups(g32(w), threadsPerThreadgroup: t32)
+        enc.setComputePipelineState(edgeFillPS)
+        enc.setTextures([pY, cY, mY, mC, stat, motion, chroma], range: 0..<7)
+        enc.dispatchThreadgroups(g16(w, nm, 2), threadsPerThreadgroup: t16)
+    }
+
+    /// Reads the edge segment results of a finished command (for reports): half motion at the edge row, hypothesis score
+    /// and the most rows filled in the segment's columns
+    private func edgeResults(_ prm: Params, into c: inout Counts) {
+        guard prm.useEdge != 0, let seg = edgeSeg, let rows = edgeRows else { return }
+        let n = Int(prm.edgeSegN), w = Int(prm.w), sw = Int(prm.edgeSegW)
+        let v = seg.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let r = rows.contents().assumingMemoryBound(to: Int32.self)
+        c.edgeSegs = (0..<(2 * n)).map { i in
+            let e = i / n, x0 = (i % n) * sw, x1 = min(w, x0 + sw)
+            var most: Int32 = 0
+            for x in x0..<x1 { most = max(most, r[e * w + x]) }
+            let line = v[2 * i], info = v[2 * i + 1]
+            return EdgeSegResult(ax: line.x, ay: line.y, cost: info.x > 0.5 ? info.y : .infinity, rows: Int(most))
+        }
+        c.edgeTop = c.edgeSegs.prefix(n).map(\.rows).max() ?? 0
+        c.edgeBot = c.edgeSegs.suffix(n).map(\.rows).max() ?? 0
+    }
+
+    /// Fills only the top and bottom edge rows. The interpolation engine spoils them, so this is called even when the
+    /// rest of the repair is off. 420v and 420f only. Empty Counts at sizes with nothing to fill, nil on failure (M is
+    /// then unchanged)
+    public func runEdge(previous p: CVPixelBuffer, current c: CVPixelBuffer, mid m: CVPixelBuffer, edge: EdgeOptions,
+                        countMin: Int32 = Params().countMin) -> Counts? {
+        let w = CVPixelBufferGetWidth(m), h = CVPixelBufferGetHeight(m)
+        var prm = Params()
+        prm.w = Int32(w)
+        prm.h = Int32(h)
+        prm.kind = 0
+        prm.countMin = countMin
+        guard CVPixelBufferGetPlaneCount(m) == 2, setupEdge(&prm, edge, w: w, h: h) else { return Counts() }
+        var keep: [CVMetalTexture] = []
+        guard let pY = texture(p, plane: 0, format: .r8Unorm, write: false, keep: &keep),
+              let cY = texture(c, plane: 0, format: .r8Unorm, write: false, keep: &keep),
+              let mY = texture(m, plane: 0, format: .r8Unorm, write: true, keep: &keep),
+              let pC = texture(p, plane: 1, format: .rg8Unorm, write: false, keep: &keep),
+              let cC = texture(c, plane: 1, format: .rg8Unorm, write: false, keep: &keep),
+              let mC = texture(m, plane: 1, format: .rg8Unorm, write: true, keep: &keep) else { return nil }
+        memset(counters.contents(), 0, 64)
+        guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return nil }
+        encodeEdge(enc, &prm, pY: pY, pC: pC, cY: cY, cC: cC, mY: mY, mC: mC)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        withExtendedLifetime(keep) {}
+        keep.removeAll()
+        if let cache { CVMetalTextureCacheFlush(cache, 0) }
+        guard cb.status == .completed else { return nil }
+        var out = Counts()
+        out.edge = Int(counters.contents().assumingMemoryBound(to: UInt32.self)[9])
+        out.kernelMS = (cb.gpuEndTime - cb.gpuStartTime) * 1000
+        edgeResults(prm, into: &out)
+        return out
+    }
+
+    /// Repairs M in place. Returns nil on failure (M is then unchanged). With edge, the top and bottom edge rows are
+    /// filled first (the checks and repairs after that see the filled M)
     public func run(previous p: CVPixelBuffer, current c: CVPixelBuffer, mid m: CVPixelBuffer, params: Params,
                     beforePrevious pp: CVPixelBuffer? = nil, markers: [Marker] = [], texts: [Marker] = [],
-                    edges: [EdgeSeg] = []) -> Counts? {
+                    edge: EdgeOptions? = nil) -> Counts? {
         var prm = params
         let w = CVPixelBufferGetWidth(m), h = CVPixelBufferGetHeight(m)
         prm.w = Int32(w)
@@ -240,26 +536,15 @@ public final class StaticFixGPU {
         prm.useTx = txs.isEmpty ? 0 : 1
         prm.txCount = Int32(txs.count)
         if txs.isEmpty { txs.append(Marker(x0: 0, y0: 0, x1: 0, y1: 0, dx: 0, dy: 0, ax: 0, ay: 0)) }
-        // Top and bottom edge rows: top band segments, then bottom band segments. 420v only (the chroma plane is filled
-        // too)
-        var egs = yuv && !edges.isEmpty && edges.count % 2 == 0 ? edges : []
-        prm.useEdge = egs.isEmpty ? 0 : 1
-        prm.edgeSegN = Int32(egs.count / 2)
-        if egs.isEmpty { egs.append(EdgeSeg(dx: 0, dy: 0)) }
+        // Top and bottom edge rows: 420v and 420f only (the chroma plane is filled too)
+        if let edge, yuv { _ = setupEdge(&prm, edge, w: w, h: h) } else { prm.useEdge = 0 }
         memset(counters.contents(), 0, 64)
         guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return nil }
         let tg = MTLSize(width: 16, height: 16, depth: 1)
         let grid = MTLSize(width: (w + 15) / 16, height: (h + 15) / 16, depth: 1)
-        if prm.useEdge != 0 {
-            // First: fill the top and bottom edge rows the interpolation spoiled (reading outside the picture as 0) from
-            // the real frames (the checks and repairs after this see the filled M)
-            enc.setComputePipelineState(edgePS)
-            enc.setTextures([pY, pC, cY, cC, mY, mC], range: 0..<6)
-            enc.setBytes(&prm, length: MemoryLayout<Params>.stride, index: 0)
-            enc.setBuffer(counters, offset: 0, index: 1)
-            enc.setBytes(&egs, length: MemoryLayout<EdgeSeg>.stride * egs.count, index: 7)
-            enc.dispatchThreadgroups(MTLSize(width: (w + 15) / 16, height: (Self.edgeMaxRows + 15) / 16, depth: 2), threadsPerThreadgroup: tg)
-        }
+        // First: fill the top and bottom edge rows the interpolation spoiled from the real frames (the checks and repairs
+        // after this see the filled M)
+        encodeEdge(enc, &prm, pY: pY, pC: pC, cY: cY, cC: cC, mY: mY, mC: mC)
         enc.setComputePipelineState(flagsPS)
         enc.setTextures([pY, pC, cY, cC, flags, ppY, mY, mC], range: 0..<8)
         enc.setBytes(&prm, length: MemoryLayout<Params>.stride, index: 0)
@@ -334,8 +619,10 @@ public final class StaticFixGPU {
         if let cache { CVMetalTextureCacheFlush(cache, 0) }
         guard cb.status == .completed else { return nil }
         let n = counters.contents().assumingMemoryBound(to: UInt32.self)
-        return Counts(edge: Int(n[9]), stat: Int(n[0]), trans: Int(n[1]), sw: Int(n[2]), total: Int(n[3]), big: Int(n[4]), mark: Int(n[5]), text: Int(n[6]),
-                      repTried: Int(n[7]), repMoving: Int(n[8]), kernelMS: (cb.gpuEndTime - cb.gpuStartTime) * 1000)
+        var out = Counts(edge: Int(n[9]), stat: Int(n[0]), trans: Int(n[1]), sw: Int(n[2]), total: Int(n[3]), big: Int(n[4]), mark: Int(n[5]), text: Int(n[6]),
+                         repTried: Int(n[7]), repMoving: Int(n[8]), kernelMS: (cb.gpuEndTime - cb.gpuStartTime) * 1000)
+        edgeResults(prm, into: &out)
+        return out
     }
 
     private static let source = """
@@ -365,9 +652,16 @@ public final class StaticFixGPU {
         int txY; int txOutY;
         int consR; int consMin;
         int useEdge; int edgeSegW; int edgeSegN;
+        int edgeR4x; int edgeR4y; int edgeBandH; int edgeNBand;
+        int edgeH4; int edgeK; int edgeBot; int edgeNMax;
+        float edgeKT; float edgeLambda; float edgeTau4; float edgeTau; float edgeTauHi; float edgeTex;
+        float edgeGMax; float edgeGSep; float edgeCap; float edgeSup; float edgeMinFrac; float edgeRamp; float edgeRatioLo; float edgeRatioHi;
+        float edgeDetC;
+        int edgeTol4; int edgeDetGap; int edgePersp; int edgeMed; int edgeDet; int edgeSrcChk;
+        int edgeDam; int edgeWMean; int edgeTail;
+        int edgeSOut; int edgeRefute;
         int repCap;
     };
-    struct Eg { int dx; int dy; };
     struct Mk { int x0; int y0; int x1; int y1; int dx; int dy; int ax; int ay; float g; int ix0; };
 
     // Luma (0 to 255, video range 16 to 235). RGhA is converted with BT.709
@@ -405,15 +699,6 @@ public final class StaticFixGPU {
             if (t[ly][lx - k] <= o || t[ly][lx + k] <= o || t[ly - k][lx] <= o || t[ly + k][lx] <= o) return true;
         }
         return false;
-    }
-
-    // Luma at a fractional position (x, y), bilinear
-    inline float Ybil(texture2d<float, access::read> t, float x, float y, constant Params& p) {
-        float fx = floor(x), fy = floor(y);
-        int ix = int(fx), iy = int(fy);
-        float u = x - fx, v = y - fy;
-        float a = Y(t, ix, iy, p), b = Y(t, ix + 1, iy, p), c = Y(t, ix, iy + 1, p), d = Y(t, ix + 1, iy + 1, p);
-        return mix(mix(a, b, u), mix(c, d, u), v);
     }
 
     // Moving repeated patterns: is the in-between frame M explained by motion at this pixel? a (half the shift 2a between
@@ -694,60 +979,801 @@ public final class StaticFixGPU {
         atomic_fetch_add_explicit(&counters[8], 1u, memory_order_relaxed);
     }
 
-    // Chroma (Cb and Cr, 0 to 1) at a fractional chroma-plane position (x, y), bilinear
-    inline float2 Cbil(texture2d<float, access::read> t, float x, float y, constant Params& p) {
-        int cw = p.w / 2, chh = p.h / 2;
-        float fx = floor(x), fy = floor(y);
-        int ix = int(fx), iy = int(fy);
-        float u = x - fx, v = y - fy;
-        uint2 q00 = uint2(clamp(ix, 0, cw - 1), clamp(iy, 0, chh - 1)), q10 = uint2(clamp(ix + 1, 0, cw - 1), clamp(iy, 0, chh - 1));
-        uint2 q01 = uint2(clamp(ix, 0, cw - 1), clamp(iy + 1, 0, chh - 1)), q11 = uint2(clamp(ix + 1, 0, cw - 1), clamp(iy + 1, 0, chh - 1));
-        return mix(mix(t.read(q00).rg, t.read(q10).rg, u), mix(t.read(q01).rg, t.read(q11).rg, u), v);
+    // Top and bottom edge rows. Apple's low-latency interpolation spoils the top and bottom rows at heights that are
+    // not a multiple of 16 (1080). Measured with two frames of value noise moved by a known shift: with vertical
+    // motion, both bands (the side content comes in from and the side it leaves through) are mixed with too little
+    // motion in about |a.y| rows (a = half the shift; the engine's motion falls toward 0 near the edge, and a weaker
+    // tail reaches about 1.5|a.y|), and where it read outside the picture as 0 they come out dark and green. The bottom
+    // two rows are dark even without motion. 1280x720 and the left and right edges are clean. The in-between content of
+    // those rows lies in P moved halfway (P(x-a)) or C moved back halfway (C(x+a)), whichever is inside the picture, so
+    // it is filled from there (their mean when both are inside).
+    //
+    // The motion is measured in M itself (the motion the engine actually drew), in fixed bands 16 rows tall that start
+    // 8 to 100 rows in from the edge:
+    //  - kEdgeVol compares, for each band, every candidate motion under which that band is intact, all on the same rows
+    //    (comparing each candidate on its own rows let small motions win on the rows nearest the edge, which follow too
+    //    little).
+    //  - kEdgeSelect takes each band's best motion as a hypothesis and keeps the one the bands fit best: the weighted
+    //    mean of how much each band intact under the hypothesis scores near it above its own lowest score, plus a
+    //    penalty when the bands it calls damaged fit better than the intact ones, plus evidence from damaged bands that
+    //    match a motion outside the tail (0 to the hypothesis). One band that follows too little, or a chance match on
+    //    a repeated pattern (a crosswalk), does not win this way.
+    //  - kEdgeFine refines the bands that agree with it at full size, and kEdgeLine fits a line through them that grows
+    //    per row (perspective: ground near the edge moves faster than further in).
+    //  - kEdgeMotion interpolates the motion per pixel linearly between segment centers, and kEdgeRows sets the rows to
+    //    fill per column (1.5 x the vertical half motion at the edge plus the bottom rows, or as far as the chroma
+    //    shows the pull toward 0 left by reading outside the picture, kEdgeExt), so the filled rows do not step at
+    //    segment borders.
+    //  - kEdgeFill blends, per pixel, the moved values with the in-place mean of P and C by how static the pixel is,
+    //    and takes no moved value from a source that is static but not explained by the motion (HUD, minimap).
+
+    #define EBIG 1e30f
+    // 8-bit values are read back as the exact integers: textures read them as k/255, and multiplying by 255 can be
+    // slightly off k, so a luma difference exactly at a threshold could go the other way. All edge math uses integer
+    // luma
+    inline float eQ(float v) { return rint(255.0 * v); }
+    inline float2 eQ2(float2 v) { return rint(255.0 * v); }
+    // Row (luma or chroma) at distance d from the edge: d in the top band (e = 0), h-1-d in the bottom band (e = 1)
+    inline int eRow(int d, int e, constant Params& p) { return e == 0 ? d : p.h - 1 - d; }
+    inline float eRowF(float d, int e, constant Params& p) { return e == 0 ? d : float(p.h - 1) - d; }
+    inline int eRowC(int d, int e, constant Params& p) { return e == 0 ? d : p.h / 2 - 1 - d; }
+    inline int eBot(int e, constant Params& p) { return e == 1 ? p.edgeBot : 0; }
+    // Largest vertical half motion under which a band starting at b is intact: (b - bottom rows) / tail factor, at most
+    // the search range
+    inline float eDMax(int b, int e, constant Params& p) { return min(float(4 * p.edgeR4y), float(b - eBot(e, p)) / p.edgeKT); }
+
+    // Bilinear luma (0 to 255) at edge coordinates (x, d). x is clamped to [0, w-1] and d to [0, K-1], neighbours too
+    inline float eYbil(texture2d<float, access::read> t, float x, float d, int e, constant Params& p) {
+        x = clamp(x, 0.0, float(p.w - 1));
+        d = clamp(d, 0.0, float(p.edgeK - 1));
+        int x0 = int(floor(x)), d0 = int(floor(d));
+        int x1 = min(x0 + 1, p.w - 1), d1 = min(d0 + 1, p.edgeK - 1);
+        float u = x - float(x0), v = d - float(d0);
+        int y0 = eRow(d0, e, p), y1 = eRow(d1, e, p);
+        float a = eQ(t.read(uint2(x0, y0)).r), b = eQ(t.read(uint2(x1, y0)).r), c = eQ(t.read(uint2(x0, y1)).r), q = eQ(t.read(uint2(x1, y1)).r);
+        return mix(mix(a, b, u), mix(c, q, u), v);
+    }
+    // Bilinear Cb and Cr (0 to 255) of the half-size chroma plane at edge coordinates. d is clamped to [0, K/2-1]
+    inline float2 eCbil(texture2d<float, access::read> t, float x, float d, int e, constant Params& p) {
+        int cw = p.w / 2, kc = p.edgeK / 2;
+        x = clamp(x, 0.0, float(cw - 1));
+        d = clamp(d, 0.0, float(kc - 1));
+        int x0 = int(floor(x)), d0 = int(floor(d));
+        int x1 = min(x0 + 1, cw - 1), d1 = min(d0 + 1, kc - 1);
+        float u = x - float(x0), v = d - float(d0);
+        int y0 = eRowC(d0, e, p), y1 = eRowC(d1, e, p);
+        float2 a = eQ2(t.read(uint2(x0, y0)).rg), b = eQ2(t.read(uint2(x1, y0)).rg), c = eQ2(t.read(uint2(x0, y1)).rg), q = eQ2(t.read(uint2(x1, y1)).rg);
+        return mix(mix(a, b, u), mix(c, q, u), v);
+    }
+    // Like eYbil, but d is only clamped to the picture height (reads more than K rows in from the edge)
+    inline float eYbilH(texture2d<float, access::read> t, float x, float d, int e, constant Params& p) {
+        x = clamp(x, 0.0, float(p.w - 1));
+        d = clamp(d, 0.0, float(p.h - 1));
+        int x0 = int(floor(x)), d0 = int(floor(d));
+        int x1 = min(x0 + 1, p.w - 1), d1 = min(d0 + 1, p.h - 1);
+        float u = x - float(x0), v = d - float(d0);
+        int y0 = eRow(d0, e, p), y1 = eRow(d1, e, p);
+        float a = eQ(t.read(uint2(x0, y0)).r), b = eQ(t.read(uint2(x1, y0)).r), c = eQ(t.read(uint2(x0, y1)).r), q = eQ(t.read(uint2(x1, y1)).r);
+        return mix(mix(a, b, u), mix(c, q, u), v);
+    }
+    // Source weight: 1 if the source position (xx, dd) is inside the picture (ramping from 0 to 1 over edgeRamp rows at
+    // the edge), 0 if that position is static but not explained by the motion. Static is judged, as for the pixel being
+    // filled, by the 3x3 window containing it with the smallest P-C difference (a window straddling the border of a
+    // moving background would call a HUD outline moving). Not explained: that frame's 3x3 luma range exceeds edgeTex
+    // (static texture: HUD and minimap text) or, with mc, it differs by more than edgeTex from the same frame one more
+    // step along (position + s2: -2a in P, +2a in C; a moving flat area must look the same there for a static look to
+    // make sense). k = 0 for P, 1 for C
+    inline float eWin(texture2d<float, access::read> st, texture2d<float, access::read> img, float xx, float dd, int k, int e,
+                      float2 s2, bool mc, constant Params& p) {
+        float win = clamp((dd + 0.5) / p.edgeRamp, 0.0, 1.0) * ((xx >= 0.0 && xx <= float(p.w - 1)) ? 1.0 : 0.0);
+        if (p.edgeSrcChk != 0 && win > 0.0) {
+            int xi = int(rint(clamp(xx, 0.0, float(p.w - 1)))), di = int(rint(clamp(dd, 0.0, float(p.edgeK - 1))));
+            float smin = EBIG;
+            for (int j = -1; j <= 1; j++)
+                for (int i = -1; i <= 1; i++)
+                    smin = min(smin, st.read(uint2(clamp(xi + i, 0, p.w - 1), e * p.edgeK + clamp(di + j, 0, p.edgeK - 1))).x);
+            if (smin <= p.edgeTau) {
+                float4 v = st.read(uint2(xi, e * p.edgeK + di));
+                if ((k == 0 ? v.y : v.z) > p.edgeTex) return 0.0;
+                float x2 = xx + s2.x, d2 = dd + s2.y;
+                if (mc && x2 >= 0.0 && x2 <= float(p.w - 1) && d2 >= 0.0 && d2 <= float(p.h - 1) &&
+                    abs(eYbil(img, xx, dd, e, p) - eYbilH(img, x2, d2, e, p)) > p.edgeTex) return 0.0;
+            }
+        }
+        return win;
+    }
+    // Static weight of pixel x, d rows from the edge, from the 3x3 window containing it with the smallest P-C
+    // difference (S, 3x3 mean), so a static pixel next to a changed border is not pulled into motion by a window that
+    // straddles the border. A textured pixel (3x3 luma range above edgeTex in both frames: HUD and subtitle letters) is
+    // static on that alone. A flat pixel matches in place by chance easily (the same ground colour on a fast-moving
+    // map), so it is static only when the two moved sources disagree (dv = |P(x-a) - C(x+a)| above edgeTau) or there is
+    // only one source. The row at the edge also has a window half outside the picture (edgeSOut). Where the moved value
+    // can be checked (ver, dv from eWstAt), the moved side disagreeing edgeRatioLo to edgeRatioHi times more than the
+    // in-place side (smin, at least edgeTau) moves the weight toward static, for textured pixels too (edgeRefute: rows
+    // at a band border, whose 3x3 range includes the bright row next to them). hold gives the static weight of a
+    // textured pixel
+    inline float eWst(texture2d<float, access::read> st, int x, int d, int e, bool ver, float dv, bool hold, constant Params& p) {
+        float smin = EBIG;
+        for (int j = -1; j <= 1; j++)
+            for (int i = -1; i <= 1; i++) {
+                int dj = d + j;
+                float4 v = st.read(uint2(clamp(x + i, 0, p.w - 1), e * p.edgeK + clamp(dj, 0, p.edgeK - 1)));
+                smin = min(smin, (dj < 0 && p.edgeSOut != 0) ? v.w : v.x);
+            }
+        float r = p.edgeTauHi - p.edgeTau;
+        float w0 = clamp((p.edgeTauHi - smin) / r, 0.0, 1.0);
+        if (!ver) return w0;
+        float4 s0 = st.read(uint2(x, e * p.edgeK + d));
+        bool tex = (s0.y > p.edgeTex && s0.z > p.edgeTex) || hold;
+        float g = clamp((dv - p.edgeTau) / r, 0.0, 1.0);
+        if (p.edgeRefute == 0) return tex ? w0 : w0 * g;
+        float cmp = clamp((dv / max(smin, p.edgeTau) - p.edgeRatioLo) / (p.edgeRatioHi - p.edgeRatioLo), 0.0, 1.0);
+        return max(tex ? w0 : g * w0, g * cmp);
+    }
+    // Check of the moved value: with both sources, against each other (|P(x-a) - C(x+a)|); with only P, P one more step
+    // along (P(x-2a)) against C in place; with only C, C(x+2a) against P in place. If that position is outside the
+    // picture (or static texture), there is no check and the static weight alone decides (eWst).
+    // Sources agreeing with each other only confirm the moving content, not that this pixel shows it: the moved value
+    // is used only when this pixel's look in P and C is explained by the motion (P(x) and P(x-2a), or C(x) and C(x+2a),
+    // within edgeTex, with that position inside the picture and not static texture). Otherwise it may be covered (HUD)
+    // and keeps the static weight (hold)
+    inline float eWstAt(texture2d<float, access::read> st, texture2d<float, access::read> pY, texture2d<float, access::read> cY,
+                        int x, int d, int e, float2 a, float wP, float wC, constant Params& p) {
+        bool ver = false, hold = false;
+        float dv = 0.0;
+        float2 n2 = float2(0.0);
+        if (wP > 0.0 && wC > 0.0) {
+            ver = true;
+            dv = abs(eYbil(pY, float(x) - a.x, float(d) - a.y, e, p) - eYbil(cY, float(x) + a.x, float(d) + a.y, e, p));
+            if (p.edgeRefute != 0) {
+                float xa = float(x) - 2.0 * a.x, da = float(d) - 2.0 * a.y, xb = float(x) + 2.0 * a.x, db = float(d) + 2.0 * a.y;
+                bool expl = eWin(st, pY, xa, da, 0, e, n2, false, p) > 0.0 &&
+                            abs(eYbil(pY, float(x), float(d), e, p) - eYbil(pY, xa, da, e, p)) <= p.edgeTex;
+                if (!expl)
+                    expl = eWin(st, cY, xb, db, 1, e, n2, false, p) > 0.0 &&
+                           abs(eYbil(cY, float(x), float(d), e, p) - eYbil(cY, xb, db, e, p)) <= p.edgeTex;
+                hold = !expl;
+            }
+        } else if (p.edgeRefute != 0 && wP > 0.0) {
+            float x2 = float(x) - 2.0 * a.x, d2 = float(d) - 2.0 * a.y;
+            if (eWin(st, pY, x2, d2, 0, e, n2, false, p) > 0.0) { ver = true; dv = abs(eYbil(cY, float(x), float(d), e, p) - eYbil(pY, x2, d2, e, p)); }
+        } else if (p.edgeRefute != 0 && wC > 0.0) {
+            float x2 = float(x) + 2.0 * a.x, d2 = float(d) + 2.0 * a.y;
+            if (eWin(st, cY, x2, d2, 1, e, n2, false, p) > 0.0) { ver = true; dv = abs(eYbil(pY, float(x), float(d), e, p) - eYbil(cY, x2, d2, e, p)); }
+        }
+        return eWst(st, x, d, e, ver, dv, hold, p);
+    }
+    inline float eMed3(float a, float b, float c) { return max(min(a, b), min(max(a, b), c)); }
+    // Median (mean of the middle two for an even count, as numpy.median). Sorts a
+    inline float eMedian(thread float* a, int n) {
+        for (int i = 1; i < n; i++) {
+            float v = a[i];
+            int j = i - 1;
+            while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; j--; }
+            a[j + 1] = v;
+        }
+        return (n & 1) ? a[n / 2] : 0.5 * (a[n / 2 - 1] + a[n / 2]);
     }
 
-    // Top and bottom edge rows: Apple's low-latency interpolation (1920x1080) reads outside the top and bottom of the
-    // picture as 0 (luma 0, chroma 0 = green) when it makes the in-between frame. Even with two identical frames the
-    // bottom two luma rows come out 13 to 19 darker and the bottom chroma row is pulled toward 0 (a green line), and with
-    // vertical motion the rows that come in from or go out past the edge (half the shift) are mixed with 0. Left and
-    // right edges and 1280x720 are clean, and the values in the padding rows of our buffers make no difference. The
-    // in-between content of those rows lies in P moved halfway (P(x-a)) or C moved back halfway (C(x+a)), whichever is
-    // inside the picture, so it is filled from there (their mean when both are inside). a is half the edge band motion
-    // MidFixer measured per horizontal segment (linear between segment centers). Rows filled: in the top band |a.y|
-    // rounded up, in the bottom band 2 more (rows that break even without motion)
-    kernel void kEdge(texture2d<float, access::read> pY [[texture(0)]],
-                      texture2d<float, access::read> pC [[texture(1)]],
-                      texture2d<float, access::read> cY [[texture(2)]],
-                      texture2d<float, access::read> cC [[texture(3)]],
-                      texture2d<float, access::read_write> mY [[texture(4)]],
-                      texture2d<float, access::read_write> mC [[texture(5)]],
-                      constant Params& p [[buffer(0)]],
-                      device atomic_uint* counters [[buffer(1)]],
-                      constant Eg* eg [[buffer(7)]],
-                      uint3 gid [[thread_position_in_grid]]) {
-        int x = int(gid.x), r = int(gid.y), e = int(gid.z);  // e: 0 = top band, 1 = bottom band
-        if (x >= p.w || r >= p.h / 2) return;
-        int y = e == 0 ? r : p.h - 1 - r;
-        float fs = (float(x) + 0.5) / float(p.edgeSegW) - 0.5;
-        int s0 = clamp(int(floor(fs)), 0, p.edgeSegN - 1), s1 = min(s0 + 1, p.edgeSegN - 1);
-        float u = clamp(fs - float(s0), 0.0, 1.0);
-        Eg g0 = eg[e * p.edgeSegN + s0], g1 = eg[e * p.edgeSegN + s1];
-        float2 a = 0.5 * mix(float2(g0.dx, g0.dy), float2(g1.dx, g1.dy), u);
-        int nb = int(ceil(abs(a.y) - 0.001)) + (e == 1 ? 2 : 0);
-        if (r >= nb) return;
-        float yp = float(y) - a.y, yc = float(y) + a.y;
-        bool inP = yp >= 0.0 && yp <= float(p.h - 1), inC = yc >= 0.0 && yc <= float(p.h - 1);
-        if (!inP && !inC) return;
-        float wP = inP ? (inC ? 0.5 : 1.0) : 0.0, wC = 1.0 - wP;
-        float m0 = mY.read(uint2(x, y)).r * 255.0;
-        float v = wP * Ybil(pY, float(x) - a.x, yp, p) + wC * Ybil(cY, float(x) + a.x, yc, p);
-        mY.write(float4(v / 255.0, 0, 0, 1), uint2(x, y));
+    // Quarter-size bands: 4x4 mean luma. Rows count from the edge (y in the top band, h-1-y in the bottom). Slice k =
+    // frame (0 P, 1 C, 2 M) * 2 + band
+    kernel void kEdgeDown(texture2d<float, access::read> pY [[texture(0)]],
+                          texture2d<float, access::read> cY [[texture(1)]],
+                          texture2d<float, access::read> mY [[texture(2)]],
+                          texture2d<float, access::write> sm [[texture(3)]],
+                          constant Params& p [[buffer(0)]],
+                          uint3 gid [[thread_position_in_grid]]) {
+        int x4 = int(gid.x), r4 = int(gid.y), k = int(gid.z);
+        if (x4 >= p.w / 4 || r4 >= p.edgeH4 || k >= 6) return;
+        int f = k / 2, e = k % 2;
+        float s = 0;
+        for (int j = 0; j < 4; j++) {
+            int y = eRow(4 * r4 + j, e, p);
+            for (int i = 0; i < 4; i++) {
+                int x = 4 * x4 + i;
+                uint2 q = uint2(clamp(x, 0, p.w - 1), clamp(y, 0, p.h - 1));
+                s += eQ(f == 0 ? pY.read(q).r : (f == 1 ? cY.read(q).r : mY.read(q).r));
+            }
+        }
+        sm.write(float4(s / 16.0, 0, 0, 0), uint2(x4, k * p.edgeH4 + r4));
+    }
+
+    // For every pixel of the K edge rows: the 3x3 mean P-C difference at the same position (S, for the static test and
+    // weight) and the 3x3 luma range of P and of C (static-source test). Each 16x16 threadgroup reads the integer luma
+    // of its 18x18 area once into threadgroup memory
+    kernel void kEdgeStat(texture2d<float, access::read> pY [[texture(0)]],
+                          texture2d<float, access::read> cY [[texture(1)]],
+                          texture2d<float, access::write> st [[texture(2)]],
+                          constant Params& p [[buffer(0)]],
+                          uint3 gid [[thread_position_in_grid]],
+                          uint3 tgp [[threadgroup_position_in_grid]],
+                          uint3 lid [[thread_position_in_threadgroup]]) {
+        threadgroup float tA[18][18], tB[18][18];
+        int e = int(tgp.z), x0 = int(tgp.x) * 16 - 1, d0 = int(tgp.y) * 16 - 1;
+        for (int i = int(lid.y * 16 + lid.x); i < 18 * 18; i += 256) {
+            int r = i / 18, c = i % 18;
+            uint2 q = uint2(clamp(x0 + c, 0, p.w - 1), clamp(eRow(d0 + r, e, p), 0, p.h - 1));
+            tA[r][c] = eQ(pY.read(q).r);
+            tB[r][c] = eQ(cY.read(q).r);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int x = int(gid.x), d = int(gid.y);
+        if (x >= p.w || d >= p.edgeK || e > 1) return;
+        int lx = int(lid.x) + 1, ly = int(lid.y) + 1;
+        float s = 0, pmx = 0, pmn = 255, cmx = 0, cmn = 255;
+        for (int j = -1; j <= 1; j++)
+            for (int i = -1; i <= 1; i++) {
+                float a = tA[ly + j][lx + i], b = tB[ly + j][lx + i];
+                s += abs(a - b);
+                pmx = max(pmx, a); pmn = min(pmn, a);
+                cmx = max(cmx, b); cmn = min(cmn, b);
+            }
+        // The row at the edge (d = 0) also stores the P-C difference of the window half outside the picture (eWst)
+        float so = 0;
+        if (d == 0) {
+            for (int i = -1; i <= 1; i++) so += abs(tA[ly][lx + i] - tB[ly][lx + i]);
+            so /= 3.0;
+        }
+        st.write(float4(s / 9.0, pmx - pmn, cmx - cmn, so), uint2(x, e * p.edgeK + d));
+    }
+
+    // Wide search at quarter size (one threadgroup = one segment, one band, one edge): in band b (edgeBandH rows from b
+    // rows in), every candidate under which the band is intact (vertical half motion at most eDMax) is compared on the
+    // same rows. Only moving pixels (quarter-size P-C difference above edgeTau4) count: the per-pixel sum of the luma
+    // differences between M and P(x-a) and between M and C(x+a). A candidate that compares less than half of the moving
+    // pixels is dropped (EBIG). Output: the score of every candidate (vol, for kEdgeSelect), the band result (best
+    // candidate with the small-motion bias added; ties go to the lower index, vertical first), the lowest score, and
+    // the share of moving pixels
+    #define EV_ROWS 36
+    #define EV_COLS 64
+    kernel void kEdgeVol(texture2d<float, access::read> sm [[texture(0)]],
+                         constant Params& p [[buffer(0)]],
+                         device float* vol [[buffer(8)]],
+                         device float4* band [[buffer(9)]],
+                         constant int* bands [[buffer(10)]],
+                         uint3 tg [[threadgroup_position_in_grid]],
+                         uint li [[thread_index_in_threadgroup]]) {
+        threadgroup float tP[EV_ROWS][EV_COLS];
+        threadgroup float tC[EV_ROWS][EV_COLS];
+        threadgroup float tM[4][32];
+        threadgroup uchar tMv[4][32];
+        threadgroup float rc[256];
+        threadgroup int ri[256];
+        threadgroup float rm[256];
+        threadgroup float rs[256];
+        threadgroup int rn[256];
+        int s = int(tg.x), bi = int(tg.y), e = int(tg.z);
+        int w4 = p.w / 4, sw4 = p.edgeSegW / 4, RX = p.edgeR4x, RD = p.edgeR4y, nr = p.edgeBandH / 4;
+        int x0 = s * sw4, nx = min(sw4, w4 - x0);
+        int b = bands[bi], r0 = b / 4;
+        int dlim = int(floor(eDMax(b, e, p) / 4.0 + 1e-6));
+        int rows = nr + 2 * dlim, cols = nx + 2 * RX;
+        int oP = e * p.edgeH4, oC = (2 + e) * p.edgeH4, oM = (4 + e) * p.edgeH4;
+        // Pixels outside the picture (horizontally) are -1 (luma is never negative)
+        for (int i = int(li); i < rows * cols; i += 256) {
+            int r = i / cols, c = i % cols;
+            int x = x0 - RX + c, rr = r0 - dlim + r;
+            bool in = x >= 0 && x < w4;
+            tP[r][c] = in ? sm.read(uint2(x, oP + rr)).r : -1.0;
+            tC[r][c] = in ? sm.read(uint2(x, oC + rr)).r : -1.0;
+        }
+        for (int i = int(li); i < nr * nx; i += 256) {
+            int r = i / nx, c = i % nx;
+            float a = sm.read(uint2(x0 + c, oP + r0 + r)).r, q = sm.read(uint2(x0 + c, oC + r0 + r)).r;
+            tM[r][c] = sm.read(uint2(x0 + c, oM + r0 + r)).r;
+            tMv[r][c] = abs(a - q) > p.edgeTau4 ? 1 : 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int nmov = 0;
+        for (int r = 0; r < nr; r++)
+            for (int c = 0; c < nx; c++) nmov += tMv[r][c];
+        int nxc = 2 * RX + 1, nc = (2 * RD + 1) * nxc;
+        int idx = (e * p.edgeNBand + bi) * p.edgeSegN + s;
+        device float* v = vol + idx * nc;
+        // Each thread counts candidates i = li + 256k (k < 5, up to 33x33 = 1089) together, reading M and the moving
+        // flag once per pixel and keeping one sum per candidate. Quarter-size luma values are multiples of 1/16, so the
+        // sums do not depend on the order of addition. Scores are written, and the best is chosen, in increasing i
+        float csum[5];
+        int ccnt[5], cad[5], cax[5];
+        bool cok[5];
+        bool act = false;
+        for (int k = 0; k < 5; k++) {
+            int i = int(li) + 256 * k;
+            cad[k] = i / nxc - RD;
+            cax[k] = i % nxc - RX;
+            cok[k] = i < nc && abs(cad[k]) <= dlim;
+            act = act || cok[k];
+            csum[k] = 0;
+            ccnt[k] = 0;
+        }
+        if (act) {
+            for (int r = 0; r < nr; r++)
+                for (int c = 0; c < nx; c++) {
+                    if (tMv[r][c] == 0) continue;
+                    float m = tM[r][c];
+                    for (int k = 0; k < 5; k++) {
+                        if (!cok[k]) continue;
+                        float a = tP[r + dlim - cad[k]][c + RX - cax[k]], q = tC[r + dlim + cad[k]][c + RX + cax[k]];
+                        if (a < 0.0 || q < 0.0) continue;
+                        csum[k] += abs(m - a) + abs(m - q);
+                        ccnt[k]++;
+                    }
+                }
+        }
+        float best = 2.0 * EBIG, mn = 2.0 * EBIG, sum1 = 0.0;
+        int bix = -1, n1 = 0;
+        for (int k = 0; k < 5; k++) {
+            int i = int(li) + 256 * k;
+            if (i >= nc) break;
+            int ad4 = cad[k], ax4 = cax[k];
+            float raw = EBIG;
+            if (cok[k] && ccnt[k] > 0 && 2 * ccnt[k] >= nmov) raw = csum[k] / float(ccnt[k]);
+            v[i] = raw;
+            mn = min(mn, raw);
+            if (raw < EBIG) {
+                float cost = raw + p.edgeLambda * 4.0 * float(abs(ax4) + abs(ad4));
+                if (cost < best) { best = cost; bix = i; }
+                sum1 += raw;
+                n1++;
+            }
+        }
+        rc[li] = best; ri[li] = bix; rm[li] = mn; rs[li] = sum1; rn[li] = n1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = 128; st > 0; st >>= 1) {
+            if (li < st) {
+                float c2 = rc[li + st];
+                int i2 = ri[li + st];
+                if (i2 >= 0 && (ri[li] < 0 || c2 < rc[li] || (c2 == rc[li] && i2 < ri[li]))) { rc[li] = c2; ri[li] = i2; }
+                rm[li] = min(rm[li], rm[li + st]);
+                rs[li] += rs[li + st];
+                rn[li] += rn[li + st];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (li == 0) {
+            int i = ri[0];
+            int nAll = 2 * p.edgeNBand * p.edgeSegN;
+            float4 o = float4(0, 0, EBIG, nx > 0 ? float(nmov) / float(nr * nx) : 0.0);
+            if (i >= 0) o.xyz = float3(float(4 * (i % nxc - RX)), float(4 * (i / nxc - RD)), rc[0]);
+            band[idx] = o;
+            // The band's lowest score and the mean score of the compared candidates (band weight in kEdgeSelect = mean
+            // - lowest)
+            band[nAll + idx] = float4(rm[0], rn[0] > 0 ? rs[0] / float(rn[0]) : EBIG, 0, 0);
+        }
+    }
+
+    // Choosing the motion (per segment and edge). Bands with a wide-search result and more than edgeMinFrac moving
+    // pixels are known, and each known band's best value is a hypothesis. For every band that would be intact under it
+    // (start at least 1.5|vertical half motion| + bottom rows), the excess = lowest score within ±edgeTol4 cells of the
+    // hypothesis - that band's lowest score (at most edgeCap) is averaged with the band's weight (mean of its wide-
+    // search scores - lowest, edgeWMean). Added to that: a damage penalty (edgeDam: by how much the median lowest score
+    // of the bands the hypothesis calls damaged is below the median score of the intact bands at the hypothesis, at
+    // most edgeCap), evidence from damaged bands that match a motion outside the tail 0..hypothesis (edgeTail,
+    // EdgeOptions.tail), and the small-motion bias. The lowest wins. Bands within edgeSup of it (and the band that gave
+    // it) are trusted and refined, starting from their lowest cell near the hypothesis.
+    // One threadgroup per segment and edge (256 threads, up to 16 bands): (1) one thread per band pair (hypothesis
+    // band, compared band) finds the costly lowest score, (2) one thread per hypothesis adds up its score, (3) thread 0
+    // picks the lowest in band order, (4) one thread per trusted band finds its starting cell. Minimums do not depend
+    // on order, so the result is the same as with one thread doing it all
+    kernel void kEdgeSelect(constant Params& p [[buffer(0)]],
+                            device const float* vol [[buffer(8)]],
+                            device float4* band [[buffer(9)]],
+                            constant int* bands [[buffer(10)]],
+                            device int* sel [[buffer(11)]],
+                            device float4* seg [[buffer(12)]],
+                            uint2 tg [[threadgroup_position_in_grid]],
+                            uint li [[thread_index_in_threadgroup]]) {
+        threadgroup float tMin[16][16];
+        threadgroup float tSc[16];
+        threadgroup int tSup[16], tHx[16], tHd[16];
+        threadgroup int tOk[16];
+        threadgroup int tBest[3];
+        int s = int(tg.x), e = int(tg.y);
+        int NB = p.edgeNBand, RX = p.edgeR4x, RD = p.edgeR4y, T4 = p.edgeTol4;
+        int nxc = 2 * RX + 1, nc = (2 * RD + 1) * nxc, nAll = 2 * NB * p.edgeSegN;
+        int known = 0;
+        for (int bi = 0; bi < NB; bi++) {
+            float4 c = band[(e * NB + bi) * p.edgeSegN + s];
+            if (c.z < EBIG && c.w >= p.edgeMinFrac) known |= 1 << bi;
+        }
+        // (1) Lowest score per band pair
+        int ph = int(li) / 16, pb = int(li) % 16;
+        if (ph < NB && pb < NB && (known & (1 << ph)) != 0 && (known & (1 << pb)) != 0) {
+            float4 ch = band[(e * NB + ph) * p.edgeSegN + s];
+            int hx4 = int(rint(ch.x / 4.0)), hd4 = int(rint(ch.y / 4.0));
+            float D = p.edgeKT * float(abs(4 * hd4)) + float(eBot(e, p));
+            device const float* v = vol + ((e * NB + pb) * p.edgeSegN + s) * nc;
+            float m = EBIG;
+            if (float(bands[pb]) < D) {
+                if (p.edgeTail != 0) {
+                    // Best score per cell from 0 to the hypothesis (±edgeTol4); (2) weighs it against the band's best
+                    // score
+                    int L = max(max(abs(hx4), abs(hd4)), 1);
+                    for (int t = 0; t <= L; t++) {
+                        int tx = int(rint(float(hx4 * t) / float(L))), td = int(rint(float(hd4 * t) / float(L)));
+                        int ty0 = max(0, td + RD - T4), ty1 = min(2 * RD + 1, td + RD + T4 + 1);
+                        int tx0 = max(0, tx + RX - T4), tx1 = min(2 * RX + 1, tx + RX + T4 + 1);
+                        for (int y = ty0; y < ty1; y++)
+                            for (int x = tx0; x < tx1; x++) m = min(m, v[y * nxc + x]);
+                    }
+                }
+            } else {
+                int y0 = max(0, hd4 + RD - T4), y1 = min(2 * RD + 1, hd4 + RD + T4 + 1);
+                int xa = max(0, hx4 + RX - T4), xb = min(2 * RX + 1, hx4 + RX + T4 + 1);
+                for (int y = y0; y < y1; y++)
+                    for (int x = xa; x < xb; x++) m = min(m, v[y * nxc + x]);
+            }
+            tMin[ph][pb] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // (2) Score per hypothesis, skipped when a lower band gave the same hypothesis
+        if (int(li) < NB) {
+            int hb = int(li);
+            bool ok = false;
+            float sc = 2.0 * EBIG;
+            int sup = 0, hx4 = 0, hd4 = 0;
+            if ((known & (1 << hb)) != 0) {
+                float4 ch = band[(e * NB + hb) * p.edgeSegN + s];
+                hx4 = int(rint(ch.x / 4.0)); hd4 = int(rint(ch.y / 4.0));
+                bool dup = false;
+                for (int k = 0; k < hb; k++) {
+                    if ((known & (1 << k)) == 0) continue;
+                    float4 ck = band[(e * NB + k) * p.edgeSegN + s];
+                    dup = dup || (int(rint(ck.x / 4.0)) == hx4 && int(rint(ck.y / 4.0)) == hd4);
+                }
+                if (!dup) {
+                    float D = p.edgeKT * float(abs(4 * hd4)) + float(eBot(e, p));
+                    float exs = 0, exw = 0, ws = 0, tail = 0;
+                    float cv[16], dm[16];
+                    int exn = 0, ndm = 0;
+                    for (int bi = 0; bi < NB; bi++) {
+                        if ((known & (1 << bi)) == 0) continue;
+                        float2 bs = band[nAll + (e * NB + bi) * p.edgeSegN + s].xy;
+                        if (float(bands[bi]) < D) {
+                            dm[ndm++] = bs.x;
+                            if (p.edgeTail != 0) {
+                                float vt = tMin[hb][bi];
+                                if (vt < EBIG) {
+                                    float q = clamp((vt / max(bs.x, p.edgeTau) - p.edgeRatioLo) / (p.edgeRatioHi - p.edgeRatioLo), 0.0, 1.0);
+                                    tail += max(bs.y - bs.x, 0.0) * q * min(vt - bs.x, p.edgeCap);
+                                }
+                            }
+                            continue;
+                        }
+                        float m = tMin[hb][bi];
+                        float ex = m < EBIG ? min(m - bs.x, p.edgeCap) : p.edgeCap;
+                        float wb = max(bs.y - bs.x, 0.0);
+                        exs += ex;
+                        exw += wb * ex;
+                        ws += wb;
+                        cv[exn++] = m;
+                        if (ex <= p.edgeSup || bi == hb) sup |= 1 << bi;
+                    }
+                    if (exn > 0) {
+                        float pen = 0.0;
+                        if (p.edgeDam != 0 && ndm > 0) pen = min(max(0.0, eMedian(cv, exn) - eMedian(dm, ndm)), p.edgeCap);
+                        float exm = (p.edgeWMean != 0 && ws > 1e-6) ? (exw + tail) / ws : exs / float(exn);
+                        sc = exm + pen + p.edgeLambda * 4.0 * float(abs(hx4) + abs(hd4));
+                        ok = true;
+                    }
+                }
+            }
+            tOk[hb] = ok ? 1 : 0; tSc[hb] = sc; tSup[hb] = sup; tHx[hb] = hx4; tHd[hb] = hd4;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // (3) Lowest hypothesis in band order (ties go to the lower band)
+        if (li == 0) {
+            int bestSup = 0, bhx = 0, bhd = 0;
+            float bestSc = 2.0 * EBIG;
+            for (int hb = 0; hb < NB; hb++)
+                if (tOk[hb] != 0 && tSc[hb] < bestSc) { bestSc = tSc[hb]; bestSup = tSup[hb]; bhx = tHx[hb]; bhd = tHd[hb]; }
+            tBest[0] = bestSup; tBest[1] = bhx; tBest[2] = bhd;
+            sel[e * p.edgeSegN + s] = bestSup;
+            seg[(e * p.edgeSegN + s) * 2 + 1] = float4(bestSup != 0 ? 1.0 : 0.0, bestSup != 0 ? bestSc : 0.0, float(bestSup), 0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // (4) Starting cell of the refinement per trusted band
+        int bestSup = tBest[0], bhx = tBest[1], bhd = tBest[2];
+        int bi = int(li);
+        if (bi < NB && (bestSup & (1 << bi)) != 0) {
+            int y0 = max(0, bhd + RD - T4), y1 = min(2 * RD + 1, bhd + RD + T4 + 1);
+            int xa = max(0, bhx + RX - T4), xb = min(2 * RX + 1, bhx + RX + T4 + 1);
+            int idx = (e * NB + bi) * p.edgeSegN + s;
+            device const float* v = vol + idx * nc;
+            float m = 2.0 * EBIG;
+            int my = y0, mx = xa;
+            for (int y = y0; y < y1; y++)
+                for (int x = xa; x < xb; x++)
+                    if (v[y * nxc + x] < m) { m = v[y * nxc + x]; my = y; mx = x; }
+            float4 c = band[idx];
+            band[idx] = float4(float(4 * (mx - RX)), float(4 * (my - RD)), c.z, c.w);
+        }
+    }
+
+    // Full-size refinement (one threadgroup = one segment, one trusted band, one edge): ±2 pixels around the start in
+    // 0.5 steps (81 candidates), compared on the same rows of the band (every second pixel across) at moving pixels (S
+    // above edgeTau) only. Candidates that compare less than half of the moving pixels or whose vertical half motion
+    // damages the band are dropped; if all are dropped, the start stays
+    kernel void kEdgeFine(texture2d<float, access::sample> pY [[texture(0)]],
+                          texture2d<float, access::sample> cY [[texture(1)]],
+                          texture2d<float, access::read> mY [[texture(2)]],
+                          texture2d<float, access::read> st [[texture(3)]],
+                          constant Params& p [[buffer(0)]],
+                          device float4* band [[buffer(9)]],
+                          constant int* bands [[buffer(10)]],
+                          device const int* sel [[buffer(11)]],
+                          uint3 tg [[threadgroup_position_in_grid]],
+                          uint li [[thread_index_in_threadgroup]]) {
+        threadgroup float tM[16][64];
+        threadgroup uchar tMv[16][64];
+        threadgroup float rc[128];
+        threadgroup int ri[128];
+        int s = int(tg.x), bi = int(tg.y), e = int(tg.z);
+        if ((sel[e * p.edgeSegN + s] & (1 << bi)) == 0) return;
+        int b = bands[bi], bh = min(p.edgeBandH, 16), nx = min(p.edgeSegW / 2, 64), x0 = s * p.edgeSegW;
+        for (int i = int(li); i < bh * nx; i += 128) {
+            int r = i / nx, c = i % nx;
+            int x = x0 + 2 * c, d = b + r;
+            int xc = min(x, p.w - 1);
+            tM[r][c] = eQ(mY.read(uint2(xc, eRow(d, e, p))).r);
+            tMv[r][c] = (x < p.w && float(st.read(uint2(xc, e * p.edgeK + d)).r) > p.edgeTau) ? 1 : 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int tot = 0;
+        for (int r = 0; r < bh; r++)
+            for (int c = 0; c < nx; c++) tot += tMv[r][c];
+        int nAll = 2 * p.edgeNBand * p.edgeSegN, idx = (e * p.edgeNBand + bi) * p.edgeSegN + s;
+        float4 c0 = band[idx];
+        float dl = eDMax(b, e, p);
+        float best = 2.0 * EBIG;
+        int bix = -1;
+        if (li < 81) {
+            float ax = c0.x + 0.5 * float(int(li) % 9 - 4), ad = c0.y + 0.5 * float(int(li) / 9 - 4);
+            float sum = 0;
+            int cnt = 0;
+            for (int r = 0; r < bh; r++) {
+                float d = float(b + r);
+                float yp = eRowF(d - ad, e, p), yq = eRowF(d + ad, e, p);
+                for (int c = 0; c < nx; c++) {
+                    if (tMv[r][c] == 0) continue;
+                    float x = float(x0 + 2 * c), xp = x - ax, xq = x + ax;
+                    if (xp < 0.0 || xq < 0.0 || xp > float(p.w - 1) || xq > float(p.w - 1)) continue;
+                    float m = tM[r][c];
+                    sum += abs(m - YB(pY, xp, yp, p)) + abs(m - YB(cY, xq, yq, p));
+                    cnt++;
+                }
+            }
+            if (cnt > 0 && 2 * cnt >= tot && abs(ad) <= dl + 1e-6) { best = sum / float(cnt) + p.edgeLambda * (abs(ax) + abs(ad)); bix = int(li); }
+        }
+        rc[li] = best; ri[li] = bix;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stp = 64; stp > 0; stp >>= 1) {
+            if (li < stp) {
+                float c2 = rc[li + stp];
+                int i2 = ri[li + stp];
+                if (i2 >= 0 && (ri[li] < 0 || c2 < rc[li] || (c2 == rc[li] && i2 < ri[li]))) { rc[li] = c2; ri[li] = i2; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (li == 0) {
+            int i = ri[0];
+            band[2 * nAll + idx] = i < 0 ? float4(c0.x, c0.y, EBIG, 0)
+                                         : float4(c0.x + 0.5 * float(i % 9 - 4), c0.y + 0.5 * float(i / 9 - 4), rc[0], 0);
+        }
+    }
+
+    // Line fit (per segment and edge): a(d) = c0 + slope·d through the refined half motion of the trusted bands (at
+    // each band's middle distance). slope = median of the slopes of band pairs more than edgeGSep apart (clamped to
+    // ±edgeGMax, 0 without pairs), c0 = median of (value - slope·distance)
+    kernel void kEdgeLine(constant Params& p [[buffer(0)]],
+                          device const float4* band [[buffer(9)]],
+                          constant int* bands [[buffer(10)]],
+                          device const int* sel [[buffer(11)]],
+                          device float4* seg [[buffer(12)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+        int s = int(gid.x), e = int(gid.y);
+        if (s >= p.edgeSegN || e > 1) return;
+        int mask = sel[e * p.edgeSegN + s];
+        float4 line = float4(0);
+        if (mask != 0) {
+            int nAll = 2 * p.edgeNBand * p.edgeSegN;
+            float dd[16], vx[16], vy[16];
+            int n = 0;
+            for (int bi = 0; bi < p.edgeNBand && n < 16; bi++) {
+                if ((mask & (1 << bi)) == 0) continue;
+                float4 f = band[2 * nAll + (e * p.edgeNBand + bi) * p.edgeSegN + s];
+                dd[n] = float(bands[bi]) + 0.5 * float(p.edgeBandH);
+                vx[n] = f.x; vy[n] = f.y;
+                n++;
+            }
+            float2 sl = float2(0);
+            if (p.edgePersp != 0 && n >= 2) {
+                float sx[120], sy[120];
+                int m = 0;
+                for (int i = 0; i < n; i++)
+                    for (int j = i + 1; j < n; j++)
+                        if (abs(dd[j] - dd[i]) >= p.edgeGSep) {
+                            sx[m] = (vx[j] - vx[i]) / (dd[j] - dd[i]);
+                            sy[m] = (vy[j] - vy[i]) / (dd[j] - dd[i]);
+                            m++;
+                        }
+                if (m > 0) sl = clamp(float2(eMedian(sx, m), eMedian(sy, m)), -p.edgeGMax, p.edgeGMax);
+            }
+            float rx[16], ry[16];
+            for (int k = 0; k < n; k++) { rx[k] = vx[k] - sl.x * dd[k]; ry[k] = vy[k] - sl.y * dd[k]; }
+            line = float4(eMedian(rx, n), eMedian(ry, n), sl.x, sl.y);
+        }
+        seg[(e * p.edgeSegN + s) * 2] = line;
+    }
+
+    // Half motion of known segment ks[t] at row d: with more than three known segments, the median of the three in a
+    // row that contain ks[t] (the last three at either end; edgeMed, removes a single segment's outlier), clamped to
+    // the search range
+    inline float2 eKnownA(device const float4* seg, thread const int* ks, int nk, int t, float d, int e, constant Params& p) {
+        float4 l = seg[(e * p.edgeSegN + ks[t]) * 2];
+        float2 v = l.xy + l.zw * d;
+        if (p.edgeMed != 0 && nk >= 3) {
+            int t0 = clamp(t - 1, 0, nk - 3);
+            float4 la = seg[(e * p.edgeSegN + ks[t0]) * 2], lb = seg[(e * p.edgeSegN + ks[t0 + 1]) * 2], lc = seg[(e * p.edgeSegN + ks[t0 + 2]) * 2];
+            float2 a = la.xy + la.zw * d, b = lb.xy + lb.zw * d, c = lc.xy + lc.zw * d;
+            v = float2(eMed3(a.x, b.x, c.x), eMed3(a.y, b.y, c.y));
+        }
+        float2 lim = float2(4.0 * float(p.edgeR4x), 4.0 * float(p.edgeR4y));
+        return clamp(v, -lim, lim);
+    }
+
+    // Half motion per pixel (x, d rows from the edge): linear between the centers of the known segments and held beyond
+    // the first and last (as numpy.interp). 0 when no segment is known
+    kernel void kEdgeMotion(constant Params& p [[buffer(0)]],
+                            device const float4* seg [[buffer(12)]],
+                            texture2d<float, access::write> am [[texture(0)]],
+                            uint3 gid [[thread_position_in_grid]]) {
+        int x = int(gid.x), d = int(gid.y), e = int(gid.z);
+        if (x >= p.w || d >= p.edgeNMax || e > 1) return;
+        int ks[64];
+        int nk = 0;
+        for (int s = 0; s < p.edgeSegN && nk < 64; s++)
+            if (seg[(e * p.edgeSegN + s) * 2 + 1].x > 0.5) ks[nk++] = s;
+        float2 a = float2(0);
+        if (nk > 0) {
+            float xq = float(x) + 0.5, sw = float(p.edgeSegW), fd = float(d);
+            if (xq <= (float(ks[0]) + 0.5) * sw) {
+                a = eKnownA(seg, ks, nk, 0, fd, e, p);
+            } else if (xq >= (float(ks[nk - 1]) + 0.5) * sw) {
+                a = eKnownA(seg, ks, nk, nk - 1, fd, e, p);
+            } else {
+                int t = 0;
+                while (t < nk - 2 && (float(ks[t + 1]) + 0.5) * sw < xq) t++;
+                float xa = (float(ks[t]) + 0.5) * sw, xb = (float(ks[t + 1]) + 0.5) * sw;
+                a = mix(eKnownA(seg, ks, nk, t, fd, e, p), eKnownA(seg, ks, nk, t + 1, fd, e, p), (xq - xa) / (xb - xa));
+            }
+        }
+        am.write(float4(a, 0, 0), uint2(x, e * p.edgeNMax + d));
+    }
+
+    // Chroma fill value (per chroma sample, from the motion, source weights and static weight at the even luma
+    // position):
+    // P(x-a/2) and C(x+a/2) blended by source weight, then blended with the in-place mean by the static weight. Also
+    // the pull toward 0 (fill value - M, the smaller of Cb and Cr; both are large where the engine read outside the
+    // picture as 0)
+    kernel void kEdgeChroma(texture2d<float, access::read> pC [[texture(0)]],
+                            texture2d<float, access::read> cC [[texture(1)]],
+                            texture2d<float, access::read> mC [[texture(2)]],
+                            texture2d<float, access::read> st [[texture(3)]],
+                            texture2d<float, access::read> am [[texture(4)]],
+                            texture2d<float, access::write> ch [[texture(5)]],
+                            texture2d<float, access::read> pY [[texture(6)]],
+                            texture2d<float, access::read> cY [[texture(7)]],
+                            constant Params& p [[buffer(0)]],
+                            uint3 gid [[thread_position_in_grid]]) {
+        int cx = int(gid.x), dc = int(gid.y), e = int(gid.z), nc = p.edgeNMax / 2;
+        if (cx >= p.w / 2 || dc >= nc || e > 1) return;
+        int x = 2 * cx, d = 2 * dc;
+        float2 a = am.read(uint2(x, e * p.edgeNMax + d)).xy;
+        float xp = float(x) - a.x, dp = float(d) - a.y, xq = float(x) + a.x, dq = float(d) + a.y;
+        float wP = eWin(st, pY, xp, dp, 0, e, -2.0 * a, true, p), wC = eWin(st, cY, xq, dq, 1, e, 2.0 * a, true, p);
+        float wst = eWstAt(st, pY, cY, x, d, e, a, wP, wC, p);
+        uint2 q = uint2(cx, eRowC(dc, e, p));
+        float2 sc = 0.5 * (eQ2(pC.read(q).rg) + eQ2(cC.read(q).rg));
+        float2 mv = sc;
+        float ws = wP + wC;
+        if (ws > 0.0) {
+            float2 vp = eCbil(pC, float(cx) - 0.5 * a.x, float(dc) - 0.5 * a.y, e, p);
+            float2 vq = eCbil(cC, float(cx) + 0.5 * a.x, float(dc) + 0.5 * a.y, e, p);
+            mv = (vp * wP + vq * wC) / ws;
+        }
+        float2 nv = wst * sc + (1.0 - wst) * mv;
+        float2 m = eQ2(mC.read(q).rg);
+        ch.write(float4(nv, min(nv.x - m.x, nv.y - m.y), 0), uint2(cx, e * nc + dc));
+    }
+
+    // How far the pull toward 0 reaches from the edge (per chroma column): the pull averaged over 5 chroma samples
+    // across counts when above edgeDetC. Scanning from the edge, stop after more than edgeDetGap chroma rows without
+    // it. Result = the last chroma row with the pull, as a luma row (2·row + 2), 0 if none
+    kernel void kEdgeExt(texture2d<float, access::read> ch [[texture(0)]],
+                         constant Params& p [[buffer(0)]],
+                         device int* ext [[buffer(13)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+        int cx = int(gid.x), e = int(gid.y), cw = p.w / 2, nc = p.edgeNMax / 2;
+        if (cx >= cw || e > 1) return;
+        int last = -1, gap = 0;
+        if (p.edgeDet != 0) {
+            for (int r = 0; r < nc; r++) {
+                float s = 0;
+                for (int i = -2; i <= 2; i++) s += ch.read(uint2(clamp(cx + i, 0, cw - 1), e * nc + r)).z;
+                if (s / 5.0 > p.edgeDetC) { last = r; gap = 0; } else gap++;
+                if (gap > p.edgeDetGap) break;
+            }
+        }
+        ext[e * cw + cx] = last >= 0 ? 2 * last + 2 : 0;
+    }
+
+    // Rows to fill per luma column: the larger of 1.5 x the vertical half motion at the edge + bottom rows (the damage
+    // tail) and the pull rows (largest within 16 pixels, averaged over 33 pixels, rounded up, + 2 rows, so they run on
+    // smoothly across), at most edgeNMax
+    kernel void kEdgeRows(texture2d<float, access::read> am [[texture(0)]],
+                          constant Params& p [[buffer(0)]],
+                          device const int* ext [[buffer(13)]],
+                          device int* rows [[buffer(14)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+        int x = int(gid.x), e = int(gid.y);
+        if (x >= p.w || e > 1) return;
+        float ad0 = am.read(uint2(x, e * p.edgeNMax)).y;
+        int n = min(p.edgeNMax, int(ceil(p.edgeKT * abs(ad0) - 0.001)) + eBot(e, p));
+        if (p.edgeDet != 0) {
+            int cw = p.w / 2;
+            float sum = 0;
+            for (int j = -16; j <= 16; j++) {
+                int xj = clamp(x + j, 0, p.w - 1);
+                int lo = clamp(xj - 16, 0, p.w - 1) / 2, hi = clamp(xj + 16, 0, p.w - 1) / 2;
+                int mx = 0;
+                for (int c = lo; c <= hi; c++) mx = max(mx, ext[e * cw + c]);
+                sum += float(mx);
+            }
+            float sm = sum / 33.0;
+            if (sm > 0.0) n = min(p.edgeNMax, max(n, int(ceil(sm)) + 2));
+        }
+        rows[e * p.w + x] = n;
+    }
+
+    // Fill (pixel x, d rows from the edge, when d is within its column's rows to fill): P(x-a) and C(x+a) blended by
+    // source weight (the in-place mean if both are 0), then blended with the in-place mean (P+C)/2 by the static weight
+    // (eWst). Chroma: the pixel at an even row and column writes its chroma sample from kEdgeChroma
+    kernel void kEdgeFill(texture2d<float, access::read> pY [[texture(0)]],
+                          texture2d<float, access::read> cY [[texture(1)]],
+                          texture2d<float, access::read_write> mY [[texture(2)]],
+                          texture2d<float, access::read_write> mC [[texture(3)]],
+                          texture2d<float, access::read> st [[texture(4)]],
+                          texture2d<float, access::read> am [[texture(5)]],
+                          texture2d<float, access::read> ch [[texture(6)]],
+                          constant Params& p [[buffer(0)]],
+                          device atomic_uint* counters [[buffer(1)]],
+                          device const int* rows [[buffer(14)]],
+                          uint3 gid [[thread_position_in_grid]]) {
+        int x = int(gid.x), d = int(gid.y), e = int(gid.z);
+        if (x >= p.w || d >= p.edgeNMax || e > 1) return;
+        if (d >= rows[e * p.w + x]) return;
+        float2 a = am.read(uint2(x, e * p.edgeNMax + d)).xy;
+        float xp = float(x) - a.x, dp = float(d) - a.y, xq = float(x) + a.x, dq = float(d) + a.y;
+        float wP = eWin(st, pY, xp, dp, 0, e, -2.0 * a, true, p), wC = eWin(st, cY, xq, dq, 1, e, 2.0 * a, true, p);
+        uint2 q = uint2(x, eRow(d, e, p));
+        float sv = 0.5 * (eQ(pY.read(q).r) + eQ(cY.read(q).r));
+        float mv = sv, ws = wP + wC, vp = 0.0, vq = 0.0;
+        if (ws > 0.0) {
+            vp = eYbil(pY, xp, dp, e, p);
+            vq = eYbil(cY, xq, dq, e, p);
+            mv = (vp * wP + vq * wC) / ws;
+        }
+        float wst = eWstAt(st, pY, cY, x, d, e, a, wP, wC, p);
+        float v = wst * sv + (1.0 - wst) * mv;
+        float m0 = eQ(mY.read(q).r);
+        mY.write(float4(v / 255.0, 0, 0, 1), q);
         if (abs(v - m0) > float(p.countMin)) atomic_fetch_add_explicit(&counters[9], 1u, memory_order_relaxed);
-        // Chroma plane: the pixel at an even column and even row fills the one chroma sample of its 2x2 (the chroma plane
-        // is half size, so the shift is half too)
-        if ((x & 1) != 0 || (y & 1) != 0) return;
-        float cx = float(x / 2), cy = float(y / 2);
-        float2 cv = wP * Cbil(pC, cx - 0.5 * a.x, cy - 0.5 * a.y, p) + wC * Cbil(cC, cx + 0.5 * a.x, cy + 0.5 * a.y, p);
-        mC.write(float4(cv, 0, 1), uint2(x / 2, y / 2));
+        if ((x & 1) != 0 || (d & 1) != 0) return;
+        int cx = x / 2, dc = d / 2;
+        if (dc >= p.edgeNMax / 2) return;
+        float2 nv = ch.read(uint2(cx, e * (p.edgeNMax / 2) + dc)).xy;
+        mC.write(float4(nv / 255.0, 0, 1), uint2(cx, eRowC(dc, e, p)));
     }
 
     // Is a pixel of text fixed to the screen (static textured pixel) at q or 2 pixels away horizontally or vertically

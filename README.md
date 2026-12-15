@@ -107,6 +107,13 @@ detail composite (`D`) keeps static text sharp. The repair was tuned on 1080p fo
 in other games may not be caught. On an M1 Pro MacBook with a 720p video file, it raised the app's CPU use from about
 8% to about 20% and the delay by about 7 ms.
 
+At 1080 rows, Apple's low-latency interpolation also spoils the top and bottom rows of the in-between frames: the
+bottom rows come out dark and green, and when the picture moves up or down the rows at both edges come out torn and
+dark. These rows are filled from the real frames, moved by the motion the interpolation drew further in, whether or not
+repair is on (the stats line counts these frames as edge rows). On an M4 iMac at 1080p this takes about 3 ms of GPU
+time per in-between frame. At heights that are a multiple of 16, such as 720, the interpolation leaves the edges intact
+and nothing is filled.
+
 ### Command-line options
 
 For testing and measuring, run the binary inside the app bundle:
