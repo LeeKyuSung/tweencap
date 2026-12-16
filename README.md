@@ -98,7 +98,7 @@ in the in-between frames, and at a scene cut the two scenes melt together. With 
 - Text that stays still on screen (subtitles, HUD, menus, phone screens) is kept sharp pixel by pixel, wherever it is.
   The picture around it stays at 60 fps.
 - When a full-screen map pans, place names stay intact and the map moves at 60 fps.
-- Markers and prompts that move with objects are drawn whole at their in-between position.
+- Prompts that move with objects are drawn whole at their in-between position.
 
 Since 0.1.3 the repair works per pixel on the GPU across the whole picture. Earlier versions repaired only the subtitle
 area at the bottom by copying blocks from the previous real frame, which made the area around subtitles visibly drop to
@@ -274,12 +274,17 @@ Tweencap 설정의 소리에서 맨 위 항목(재생하지 않음)을 골라 �
 - 장면이 바뀌는 곳에서는 앞 진짜 프레임을 대신 보여 줍니다.
 - 화면에 멈춰 있는 글자(자막, HUD, 메뉴, 휴대폰 화면)는 어디에 있든 점 단위로 또렷하게 지킵니다. 둘레 화면은 60fps 그대로입니다.
 - 전체 화면 지도를 움직일 때도 지명이 깨지지 않고 지도는 60fps로 움직입니다.
-- 물체를 따라 움직이는 표시와 안내 글자는 사이 자리에 온전히 그립니다.
+- 물체를 따라 움직이는 안내 글자는 사이 자리에 온전히 그립니다.
 
 0.1.3부터 GPU에서 화면 전체를 점 단위로 고칩니다. 전에는 아래쪽 자막 자리만 앞 진짜 프레임의 네모 칸으로 바꿔서
 자막 둘레가 30fps로 끊겨 보였습니다. 글자 고침은 원래 해상도로 보간할 때만 하고, 그보다 작게 보간할 때는 장면 전환만
 고칩니다(멈춘 글자는 선명 합성 `D`가 맡음). 콘솔 게임 1080p 화면으로 맞췄기 때문에 다른 게임에서는 못 잡는 경우가
 있을 수 있습니다. M1 Pro 맥북에서 720p 영상 파일로 쟀을 때 앱 CPU가 약 8%에서 약 20%로, 지연이 약 7ms 늘었습니다.
+
+1080줄로 보간하면 애플의 저지연 보간이 사이 프레임의 맨 위·아래 줄도 망칩니다. 맨 아래 줄은 어둡고 초록빛이 되고,
+화면이 위아래로 움직일 때는 양쪽 가장자리 줄이 찢기고 어두워집니다. 이 줄은 고침을 켰든 껐든 보간이 안쪽에 그린
+움직임대로 진짜 프레임에서 옮겨 채웁니다(정보 표시에는 '가장자리 줄'로 셉니다). M4 아이맥에서 1080p로 보간할 때
+사이 프레임 한 장에 GPU 시간이 약 3ms 듭니다. 720처럼 높이가 16의 배수이면 보간이 가장자리를 망치지 않아 채우지 않습니다.
 
 ### 시험한 장비
 

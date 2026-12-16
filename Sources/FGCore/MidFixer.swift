@@ -12,15 +12,14 @@ import Foundation
 ///
 /// Two methods handle 2 (`Options.method`):
 /// - `pixel` (default): decides per pixel on the GPU (StaticFixGPU, Metal), anywhere on screen, after the CPU has judged
-///   the frame pair (scene cut, whole-picture pan, subtitle change, moving markers and text rows):
+///   the frame pair (scene cut, whole-picture pan, subtitle change, moving text rows):
 ///   (a) textured pixels (letter strokes, outlines) that are the same in both real frames keep their real value; the
 ///       background around them stays interpolated (60 fps),
 ///   (b) when most of the picture moves as one piece (panning a full-screen map), the shift is measured on the CPU and
 ///       the average of the two real frames, each moved halfway, is used,
 ///   (c) when a subtitle appears, disappears or changes, only its letter pixels and 3 pixels around them come from a
 ///       real frame (not while the picture pans),
-///   (d) cyan markers that follow objects and rows of text attached to moving objects are drawn whole at the halfway
-///       position.
+///   (d) rows of text attached to moving objects are drawn whole at the halfway position.
 /// - `tile` (the earlier method): works only inside the subtitle band.
 ///   (a) static subtitle text gets darker in the in-between frame (background motion drags across the letters and
 ///       smears them) or shifted letter fragments appear next to the text,
@@ -30,8 +29,8 @@ import Foundation
 ///   shows as a still rectangle around the words on a moving background; `pixel` has no such boxes.
 ///
 /// Frame analysis runs on the CPU. Handles 8-bit 4:2:0 biplanar (420v, 420f — the app's low-latency interpolation) and
-/// 16-bit float RGBA (RGhA, used by frame rate conversion). Other formats are passed through unchanged. Moving markers
-/// and text rows are handled for 4:2:0 only.
+/// 16-bit float RGBA (RGhA, used by frame rate conversion). Other formats are passed through unchanged. Moving text
+/// rows are handled for 4:2:0 only.
 public final class MidFixer {
     /// How text is repaired: tile = replace 16x16 tiles of the subtitle band, pixel = per pixel on the whole screen
     public enum Method: String, Sendable { case tile, pixel }
@@ -154,22 +153,8 @@ public final class MidFixer {
         /// (visibly broken before). Low-latency interpolation slightly changes line and letter edges even when both real
         /// frames are identical (17,000 pixels changed by more than 12 on a still map), so small changes are not counted
         public var pixelMinChanged = 100
-        /// Pixel method, moving markers: cyan interaction and destination markers that follow objects on screen broke in
-        /// in-between frames. Cyan pixels at half size (pixel.tealY, tealCr, tealCb) are joined into blobs through
-        /// 8-pixel cells (dropped when larger than markerMaxBox or smaller than markerMinPx). Blobs of the two frames
-        /// are paired within markerRange pixels and 0.5 to 2 times the size; when the overlap of cyan pixels (IoU) is at
-        /// least markerIoU and markerUniq times the second candidate, the marker is redrawn at the halfway position with
-        /// that shift (StaticFixGPU kMark). The box reaches markerMargin times the blob size around it (distance text and
-        /// the like). The minimap (bottom left: x below markerMiniX1, y above markerMiniY0) is excluded. 420v only
-        public var markers = true
-        public var markerRange = 150
-        public var markerIoU = 0.35
-        public var markerUniq = 1.25
-        public var markerMargin = 0.7
-        public var markerMaxBox = 112
-        public var markerMinPx = 20
-        public var markerMiniX1 = 0.245
-        public var markerMiniY0 = 0.70
+        // There is no repair for moving markers: the cyan marker redraw of 0.1.3 took bright cyan backgrounds for markers
+        // and left noisy patches, so 0.1.4 removed it
         /// Pixel method, moving text rows: a prompt attached to an object (button icons followed by an item name and
         /// price) broke while the camera turned. Text pixels at half size (the brightest of 2x2 at least txY, neutral
         /// within txChroma, with a dark pixel at most txOutY within 2 half-size pixels both left and right, or both above
@@ -256,8 +241,6 @@ public final class MidFixer {
         public var cpuMS = 0.0, gpuMS = 0.0
         /// Split timings: per-frame data (thumbnail, text map, quarter-size luma), shift search, GPU kernel time
         public var infoMS = 0.0, shiftMS = 0.0, kernelMS = 0.0
-        /// Moving markers: markers paired, pixels the GPU changed, pairing ms
-        public var mk = 0, pxMark = 0, mkMS = 0.0
         /// Tiles the subtitle-change box was widened by toward the speaker's name (name tiles found left of the first
         /// text tile)
         public var nameTiles = 0
@@ -272,12 +255,12 @@ public final class MidFixer {
         /// Top and bottom edge rows: the most rows filled in the top and in the bottom band, luma pixels changed
         public var edgeTop = 0, edgeBot = 0, pxEdge = 0
 
-        public static let header = "action\tr0\trg\trl\thist\tblend\tdx\tdy\tstatic\tdark\tghost\tchanged\ttext_tiles\tdamaged\tghost_tiles\treplaced\ttdx\ttdy\ttacc\ttacc4\ttpoints\ttrans\tswitch\tpx_static\tpx_trans\tpx_switch\tpx_total\tpx_big\tcpu_ms\tgpu_ms\tinfo_ms\tshift_ms\tkernel_ms\tmk\tpx_mark\tmk_ms\tname_tiles\ttregion\ttregion1\ttx\ttx_dx\ttx_dy\ttx_groups\tpx_text\ttx_ms\tsw_moved\trep_try\trep_moving\tedge_top\tedge_bot\tpx_edge\tnote"
+        public static let header = "action\tr0\trg\trl\thist\tblend\tdx\tdy\tstatic\tdark\tghost\tchanged\ttext_tiles\tdamaged\tghost_tiles\treplaced\ttdx\ttdy\ttacc\ttacc4\ttpoints\ttrans\tswitch\tpx_static\tpx_trans\tpx_switch\tpx_total\tpx_big\tcpu_ms\tgpu_ms\tinfo_ms\tshift_ms\tkernel_ms\tname_tiles\ttregion\ttregion1\ttx\ttx_dx\ttx_dy\ttx_groups\tpx_text\ttx_ms\tsw_moved\trep_try\trep_moving\tedge_top\tedge_bot\tpx_edge\tnote"
         public var line: String {
-            String(format: "%@\t%.2f\t%.2f\t%.2f\t%.3f\t%.3f\t%d\t%d\t%d\t%.4f\t%.4f\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.3f\t%.3f\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%d\t%d\t%.2f\t%d\t%.3f\t%.3f\t%d\t%d\t%d\t%d\t%d\t%.2f\t%d\t%d\t%d\t%d\t%d\t%d\t%@",
+            String(format: "%@\t%.2f\t%.2f\t%.2f\t%.3f\t%.3f\t%d\t%d\t%d\t%.4f\t%.4f\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.3f\t%.3f\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%d\t%.3f\t%.3f\t%d\t%d\t%d\t%d\t%d\t%.2f\t%d\t%d\t%d\t%d\t%d\t%d\t%@",
                    action.rawValue, r0, rg, rl, hist, blend, shiftX, shiftY, staticText, darkFrac, ghostFrac,
                    changed, textTiles, damagedTiles, ghostTiles, replaced, tdx, tdy, tacc, tacc4, tpoints, translated ? 1 : 0, switched ? 1 : 0,
-                   pxStatic, pxTrans, pxSwitch, pxTotal, pxBig, cpuMS, gpuMS, infoMS, shiftMS, kernelMS, mk, pxMark, mkMS, nameTiles, tregion, tregion1,
+                   pxStatic, pxTrans, pxSwitch, pxTotal, pxBig, cpuMS, gpuMS, infoMS, shiftMS, kernelMS, nameTiles, tregion, tregion1,
                    tx, txDX, txDY, txGroups, pxText, txMS, swMoved, repTried, repMoving, edgeTop, edgeBot, pxEdge, note)
         }
     }
@@ -347,8 +330,6 @@ public final class MidFixer {
         let text: TextMap?
         /// Pixel method: quarter-size luma (pan search)
         let small: Small?
-        /// Pixel method: half-size cyan pixels and blobs (moving markers)
-        let teal: TealMap?
         /// Pixel method: half-size text pixels and row blobs (moving text rows)
         let txt: TextLayer?
     }
@@ -367,18 +348,6 @@ public final class MidFixer {
         let groups: [TxGroup]
     }
 
-    private struct TealGroup {
-        var x0: Int, y0: Int, x1: Int, y1: Int  // half-size box (rounded out to 8-pixel cells)
-        var n: Int
-        var cx: Double, cy: Double
-    }
-
-    private struct TealMap {
-        let w: Int, h: Int
-        let bits: [UInt8]
-        let groups: [TealGroup]
-    }
-
     private struct Small {
         let w: Int, h: Int
         let v: [UInt8]
@@ -395,7 +364,6 @@ public final class MidFixer {
         let px = options.method == .pixel && options.subtitle
         let info = Info(thumb: Self.thumbnail(pl), text: options.subtitle ? textMap(pl) : nil,
                         small: px && options.translation ? Self.small(pl) : nil,
-                        teal: px && options.markers && pl.kind == .yuv420 ? tealMap(pl) : nil,
                         txt: px && options.textMoves && pl.kind == .yuv420 ? textLayer(pl) : nil)
         if keepAsCurrent { cached = (key, sig, info) }
         return info
@@ -788,7 +756,6 @@ public final class MidFixer {
         fileprivate var go = false
         fileprivate var w = 0, h = 0
         fileprivate var fmt: OSType = 0
-        fileprivate var markers: [StaticFixGPU.Marker] = []
         /// Moving text rows (previous-frame box and shift)
         fileprivate var texts: [StaticFixGPU.Marker] = []
         /// Measurements of the CPU checks only (the GPU's px_* fields are 0)
@@ -799,8 +766,8 @@ public final class MidFixer {
         applyPixel(planPixel(previous: p, current: c), previous: p, current: c, mid: m)
     }
 
-    /// Pixel method, CPU checks (scene cut, pan, subtitle change, moving text rows and markers). They need no in-between
-    /// frame, so an app can run them while the interpolation runs (the CPU is idle while it waits).
+    /// Pixel method, CPU checks (scene cut, pan, subtitle change, moving text rows). They need no in-between frame, so
+    /// an app can run them while the interpolation runs (the CPU is idle while it waits).
     /// Do not call the same MidFixer twice at once (it keeps the previous frame's data)
     public func planPixel(previous p: CVPixelBuffer, current c: CVPixelBuffer) -> PixelPlan {
         var plan = PixelPlan()
@@ -821,7 +788,6 @@ public final class MidFixer {
         var rep = Report()
         var prm = options.pixel
         var cut = false
-        var markers: [StaticFixGPU.Marker] = []
         var texts: [StaticFixGPU.Marker] = []
         let t0 = CFAbsoluteTimeGetCurrent()
         let ok: Bool? = Self.withPlanes(p, write: false) { pp in
@@ -867,32 +833,12 @@ public final class MidFixer {
                     switchBox(pt, ct, &prm, &rep, skip: texts, planes: (pp, cp),
                               smalls: pInfo.small.flatMap { a in cInfo.small.map { (a, $0) } })
                 }
-                if options.markers, let pt = pInfo.teal, let ct = cInfo.teal, pt.w == ct.w, pt.h == ct.h {
-                    let m0 = CFAbsoluteTimeGetCurrent()
-                    markers = pairMarkers(pt, ct)
-                    // A marker overlapping a moving text row (a cyan icon in a prompt) is drawn with the row's shift.
-                    // Measured separately at half size it was 1 pixel off, and the white letters around the marker could
-                    // be drawn twice, once with the row and once with the marker
-                    for i in markers.indices {
-                        let m = markers[i]
-                        if let t = texts.first(where: { $0.x0 < m.x1 && m.x0 < $0.x1 && $0.y0 < m.y1 && m.y0 < $0.y1 }) {
-                            markers[i].dx = t.dx; markers[i].dy = t.dy; markers[i].ax = t.ax; markers[i].ay = t.ay
-                        }
-                    }
-                    rep.mk = markers.count
-                    if Self.markerLog {
-                        let t = markers.map { "(\($0.x0),\($0.y0),\($0.x1),\($0.y1) d=\($0.dx),\($0.dy))" }.joined(separator: " ")
-                        FileHandle.standardError.write("mk \(t)\n".data(using: .utf8)!)
-                    }
-                    rep.mkMS = (CFAbsoluteTimeGetCurrent() - m0) * 1000
-                }
                 return true
             } ?? false
         }
         rep.cpuMS = (CFAbsoluteTimeGetCurrent() - t0) * 1000
         plan.rep = rep
         plan.prm = prm
-        plan.markers = markers
         plan.texts = texts
         lastTexts = (c, texts)
         if cut {
@@ -932,7 +878,7 @@ public final class MidFixer {
         }
         let t1 = CFAbsoluteTimeGetCurrent()
         guard let gpu, let n = gpu.run(previous: p, current: c, mid: m, params: plan.prm, beforePrevious: plan.pp,
-                                       markers: plan.markers, texts: plan.texts, edge: options.edgeFill ? options.edge : nil) else {
+                                       texts: plan.texts, edge: options.edgeFill ? options.edge : nil) else {
             rep.note = "GPU failed"
             return (m, rep)
         }
@@ -943,16 +889,15 @@ public final class MidFixer {
         rep.pxTrans = n.trans
         rep.pxSwitch = n.sw
         rep.pxTotal = n.total
-        rep.pxMark = n.mark
         rep.pxText = n.text
         rep.repTried = n.repTried
         rep.repMoving = n.repMoving
         rep.pxEdge = n.edge
         rep.edgeTop = n.edgeTop
         rep.edgeBot = n.edgeBot
-        if n.big >= options.pixelMinChanged || (rep.switched && n.sw > 0) || n.mark >= 30 || n.text >= 30 {
+        if n.big >= options.pixelMinChanged || (rep.switched && n.sw > 0) || n.text >= 30 {
             rep.action = .pixel
-            rep.note = [n.stat > 0 ? "static" : nil, rep.translated ? "pan" : nil, rep.switched ? "changed" : nil, n.mark >= 30 ? "marker" : nil,
+            rep.note = [n.stat > 0 ? "static" : nil, rep.translated ? "pan" : nil, rep.switched ? "changed" : nil,
                         n.text >= 30 ? "text-move" : nil]
                 .compactMap { $0 }.joined(separator: "+")
         }
@@ -987,174 +932,10 @@ public final class MidFixer {
         return rep
     }
 
-    // MARK: - Moving markers (cyan blobs)
+    // MARK: - Moving text rows
 
-    /// Half-size cyan pixels (luma from even rows and columns, chroma plane as is) and blobs joined through 8-pixel
-    /// (4 half-size pixel) cells
-    private func tealMap(_ p: Planes) -> TealMap {
-        let hw = p.w / 2, hh = p.h / 2
-        let cs = 4
-        let gw = (hw + cs - 1) / cs, gh = (hh + cs - 1) / cs
-        var bits = [UInt8](repeating: 0, count: hw * hh)
-        var cnt = [Int](repeating: 0, count: gw * gh)
-        var sx = [Int](repeating: 0, count: gw * gh), sy = [Int](repeating: 0, count: gw * gh)
-        let ty = UInt8(clamping: Int(options.pixel.tealY))
-        let tcr = UInt8(clamping: Int(options.pixel.tealCr)), tcb = UInt8(clamping: Int(options.pixel.tealCb))
-        let mx1 = Int(Double(hw) * options.markerMiniX1), my0 = Int(Double(hh) * options.markerMiniY0)
-        bits.withUnsafeMutableBufferPointer { b in
-            cnt.withUnsafeMutableBufferPointer { cn in
-                sx.withUnsafeMutableBufferPointer { sxp in
-                    sy.withUnsafeMutableBufferPointer { syp in
-                        for y in 0..<hh {
-                            let yr = p.y + 2 * y * p.yBPR
-                            let cr = p.c + y * p.cBPR
-                            let xs = y >= my0 ? mx1 : 0
-                            for x in xs..<hw where yr[2 * x] >= ty {
-                                let cb = cr[2 * x], crv = cr[2 * x + 1]
-                                if crv > tcr || cb < tcb { continue }
-                                b[y * hw + x] = 1
-                                let ci = (y / cs) * gw + x / cs
-                                cn[ci] += 1
-                                sxp[ci] += x
-                                syp[ci] += y
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        var groups: [TealGroup] = []
-        var seen = [Bool](repeating: false, count: gw * gh)
-        var stack: [Int] = []
-        let minN = max(3, options.markerMinPx / 4), maxB = options.markerMaxBox / 2
-        for i in 0..<(gw * gh) where cnt[i] > 0 && !seen[i] {
-            seen[i] = true
-            stack.append(i)
-            var n = 0, ax = 0, ay = 0
-            var gx0 = Int.max, gy0 = Int.max, gx1 = -1, gy1 = -1
-            while let c = stack.popLast() {
-                let cx = c % gw, cy = c / gw
-                n += cnt[c]; ax += sx[c]; ay += sy[c]
-                gx0 = min(gx0, cx); gx1 = max(gx1, cx); gy0 = min(gy0, cy); gy1 = max(gy1, cy)
-                for dy in -1...1 {
-                    let yy = cy + dy
-                    guard yy >= 0, yy < gh else { continue }
-                    for dx in -1...1 {
-                        let xx = cx + dx
-                        guard xx >= 0, xx < gw else { continue }
-                        let j = yy * gw + xx
-                        if cnt[j] > 0 && !seen[j] { seen[j] = true; stack.append(j) }
-                    }
-                }
-            }
-            let x0 = gx0 * cs, y0 = gy0 * cs, x1 = min(hw, (gx1 + 1) * cs), y1 = min(hh, (gy1 + 1) * cs)
-            guard n >= minN, x1 - x0 <= maxB, y1 - y0 <= maxB else { continue }
-            groups.append(TealGroup(x0: x0, y0: y0, x1: x1, y1: y1, n: n, cx: Double(ax) / Double(n), cy: Double(ay) / Double(n)))
-        }
-        return TealMap(w: hw, h: hh, bits: bits, groups: groups)
-    }
-
-    /// FG_MK_LOG=1 writes the paired marker boxes and shifts of every in-between frame to standard error (for testing)
-    static let markerLog = ProcessInfo.processInfo.environment["FG_MK_LOG"] != nil
     /// FG_TX_LOG=1 writes the text row blobs and pairing values of every in-between frame to standard error (for testing)
     static let textLog = ProcessInfo.processInfo.environment["FG_TX_LOG"] != nil
-
-    /// Pairs the cyan blobs of the two frames → markers for the GPU (full size)
-    private func pairMarkers(_ pt: TealMap, _ ct: TealMap) -> [StaticFixGPU.Marker] {
-        let w = pt.w, h = pt.h
-        let r = Double(options.markerRange) / 2
-        var out: [(n: Int, m: StaticFixGPU.Marker)] = []
-        pt.bits.withUnsafeBufferPointer { pb in
-            ct.bits.withUnsafeBufferPointer { cb in
-                for g in pt.groups {
-                    var best = (iou: -1.0, dx: 0, dy: 0)
-                    var second = 0.0
-                    // In place first (within 2 half-size pixels, 4 pixels at full size): a marker that barely moved (a
-                    // destination marker fixed to the screen) was paired with a symmetric piece 40 pixels away (the two
-                    // halves of a bracket or arc), and a stray line was drawn inside the icon
-                    var stay = (iou: -1.0, dx: 0, dy: 0)
-                    for oy in -2...2 {
-                        for ox in -2...2 {
-                            var inter = 0, cn = 0
-                            for y in g.y0..<g.y1 {
-                                let yy = y + oy
-                                guard yy >= 0, yy < h else { continue }
-                                let rp = y * w, rc = yy * w
-                                for x in g.x0..<g.x1 {
-                                    let xx = x + ox
-                                    guard xx >= 0, xx < w else { continue }
-                                    let c = cb[rc + xx] != 0
-                                    if c { cn += 1 }
-                                    if c, pb[rp + x] != 0 { inter += 1 }
-                                }
-                            }
-                            let iou = Double(inter) / Double(max(1, g.n + cn - inter))
-                            if iou > stay.iou { stay = (iou, ox, oy) }
-                        }
-                    }
-                    if stay.iou >= options.markerIoU {
-                        best = stay
-                    } else {
-                        for c in ct.groups {
-                            let ddx = c.cx - g.cx, ddy = c.cy - g.cy
-                            guard ddx * ddx + ddy * ddy <= r * r else { continue }
-                            let ratio = Double(c.n) / Double(g.n)
-                            guard ratio >= 0.5, ratio <= 2 else { continue }
-                            var cbest = (iou: -1.0, dx: 0, dy: 0)
-                            for oy in -2...2 {
-                                for ox in -2...2 {
-                                    let dx = Int(ddx.rounded()) + ox, dy = Int(ddy.rounded()) + oy
-                                    var inter = 0
-                                    for y in g.y0..<g.y1 {
-                                        let yy = y + dy
-                                        guard yy >= 0, yy < h else { continue }
-                                        let rp = y * w, rc = yy * w
-                                        for x in g.x0..<g.x1 where pb[rp + x] != 0 {
-                                            let xx = x + dx
-                                            if xx >= 0, xx < w, cb[rc + xx] != 0 { inter += 1 }
-                                        }
-                                    }
-                                    let iou = Double(inter) / Double(max(1, g.n + c.n - inter))
-                                    if iou > cbest.iou { cbest = (iou, dx, dy) }
-                                }
-                            }
-                            if cbest.iou > best.iou {
-                                second = max(second, best.iou)
-                                best = cbest
-                            } else {
-                                second = max(second, cbest.iou)
-                            }
-                        }
-                    }
-                    guard best.iou >= options.markerIoU, best.iou > options.markerUniq * second else { continue }
-                    let bw = (g.x1 - g.x0) * 2, bh = (g.y1 - g.y0) * 2
-                    let mx = Int(Double(bw) * options.markerMargin) + 4, my = Int(Double(bh) * options.markerMargin) + 4
-                    let W = w * 2, H = h * 2
-                    out.append((g.n, StaticFixGPU.Marker(x0: max(0, g.x0 * 2 - mx), y0: max(0, g.y0 * 2 - my),
-                                                         x1: min(W, g.x1 * 2 + mx), y1: min(H, g.y1 * 2 + my),
-                                                         dx: best.dx * 2, dy: best.dy * 2, ax: best.dx, ay: best.dy)))
-                }
-            }
-        }
-        // Overlapping boxes: with nearly the same shift (within 2 pixels) they become one marker, otherwise only the larger
-        // blob's stays. One icon found as two blobs and drawn twice with different shifts got a line inside it
-        var acc: [StaticFixGPU.Marker] = []
-        for (_, m) in out.sorted(by: { $0.n > $1.n }) {
-            if let i = acc.firstIndex(where: { $0.x0 < m.x1 && m.x0 < $0.x1 && $0.y0 < m.y1 && m.y0 < $0.y1 }) {
-                let a = acc[i]
-                if abs(a.dx - m.dx) <= 2, abs(a.dy - m.dy) <= 2 {
-                    acc[i] = StaticFixGPU.Marker(x0: Int(min(a.x0, m.x0)), y0: Int(min(a.y0, m.y0)), x1: Int(max(a.x1, m.x1)), y1: Int(max(a.y1, m.y1)),
-                                                 dx: Int(a.dx), dy: Int(a.dy), ax: Int(a.ax), ay: Int(a.ay))
-                }
-                continue
-            }
-            acc.append(m)
-            if acc.count == StaticFixGPU.maxMarkers { break }
-        }
-        return acc
-    }
-
-    // MARK: - Moving text rows
 
     /// Half-size text pixels (bright, neutral, with dark pixels close on both sides horizontally or vertically) and row
     /// blobs joined through 8-pixel cells

@@ -3,7 +3,7 @@ import Foundation
 import Metal
 
 /// GPU part of the per-pixel in-between frame repair (MidFixer `Method.pixel`). MidFixer first judges the frame pair on
-/// the CPU (scene cut, whole-picture pan, subtitle change, moving markers and text rows) and then calls this.
+/// the CPU (scene cut, whole-picture pan, subtitle change, moving text rows) and then calls this.
 ///
 /// Three weights are chosen per pixel, and the in-between frame (M) is repaired in place.
 /// - Static wS: pixels that are nearly the same in both real frames (P, C; small threshold) and have texture (letter
@@ -16,12 +16,6 @@ import Metal
 ///   boxes, newly revealed edges), the interpolated value stays.
 /// - Change wSw: in an in-between frame where a subtitle appears, disappears or changes, only letter-shaped pixels and
 ///   3 pixels around them inside the box chosen by the CPU come from the previous (or next) real frame.
-/// - Moving markers (kMark): cyan markers that follow objects on screen (vehicle and destination markers, dashed
-///   interaction circles) were erased or drawn twice by the interpolation. When the CPU has paired the cyan blobs of the
-///   two frames and measured the shift, the marker shape of P (cyan plus white text with a dark outline, 1 to 2 pixels
-///   around) is drawn moved by half the shift (averaged with C moved back halfway where they agree). Erasing cyan ghosts
-///   left in M at the P and C marker positions with the other real frame (mkGhost) exists but is off by default
-///   (on fast scenes the background patches stood out more than the ghost).
 /// - Moving text rows (kTextMv): rows of text attached to objects that move across the screen (interaction prompts).
 ///   When the CPU has paired the text rows of the two frames and measured the shift, pixels around the row (at its P
 ///   and C positions) that the shift explains get no static or subtitle-change repair (kFlags), and at the halfway
@@ -54,16 +48,6 @@ public final class StaticFixGPU {
         public var countMin: Int32 = 12
         /// Whether the real frame before P (PP) was passed during a pan (a static pixel must then match in PP, P and C)
         public var usePP: Int32 = 0
-        /// Moving markers (kMark): on, number of markers, cyan pixel (luma at least tealY, Cr at most tealCr, Cb at least
-        /// tealCb), white text luma, match thresholds between the two frames
-        public var useMk: Int32 = 0, mkCount: Int32 = 0
-        public var tealY: Int32 = 110, tealCr: Int32 = 108, tealCb: Int32 = 116
-        public var mkWhiteY: Int32 = 170
-        /// Erase cyan ghosts left in the in-between frame with the real frame's background (1 = on). Off by default: when
-        /// the camera turns fast, background from another moment shows as patches, which stood out more than a faint
-        /// ghost
-        public var mkGhost: Int32 = 0
-        public var mkE0: Float = 10, mkE1: Float = 28
         /// Moving text rows: on, number of rows, drawing thresholds (fully drawn when the mean 3x3 luma difference of
         /// the two moved frames is at most txE0, not drawn above txE1), threshold for turning off the static repair (is
         /// the pixel explained by the shift: luma difference between the C pixel and the P pixel before the shift, or
@@ -106,9 +90,9 @@ public final class StaticFixGPU {
         public init() {}
     }
 
-    /// One moving marker: the box around the marker in P (x0..x1, y0..y1, including a margin), the shift from P to C
-    /// (dx, dy), and the shift to the halfway position (ax, ay; the rest is on the C side).
-    /// Moving text rows use the same shape. g = C luma / P luma (text fading in or out; 1 for markers)
+    /// A box that moves between the two frames (used for moving text rows): the box in P (x0..x1, y0..y1, including a
+    /// margin), the shift from P to C (dx, dy), and the shift to the halfway position (ax, ay; the rest is on the C
+    /// side). g = C luma / P luma (text fading in or out)
     public struct Marker: Sendable {
         public var x0: Int32, y0: Int32, x1: Int32, y1: Int32
         public var dx: Int32, dy: Int32, ax: Int32, ay: Int32
@@ -191,7 +175,6 @@ public final class StaticFixGPU {
     public struct EdgeSegResult: Sendable {
         public var ax: Float, ay: Float, cost: Float, rows: Int
     }
-    public static let maxMarkers = 16
     public static let maxTexts = 8
 
     /// Changed pixels (luma changed by more than countMin): the static, pan and change shares and the total
@@ -201,8 +184,6 @@ public final class StaticFixGPU {
         public var edge = 0, edgeTop = 0, edgeBot = 0
         public var edgeSegs: [EdgeSegResult] = []
         public var stat = 0, trans = 0, sw = 0, total = 0, big = 0
-        /// Pixels whose luma moving-marker repair changed by more than countMin (drawing and ghost erasing)
-        public var mark = 0
         /// Pixels whose luma moving-text drawing changed by more than countMin
         public var text = 0
         /// Moving repeated patterns: static candidates whose in-between frame motion was searched, and those of them left
@@ -216,7 +197,6 @@ public final class StaticFixGPU {
     private let queue: MTLCommandQueue
     private let flagsPS: MTLComputePipelineState
     private let blendPS: MTLComputePipelineState
-    private let markPS: MTLComputePipelineState
     private let textPS: MTLComputePipelineState
     private let edgeDownPS: MTLComputePipelineState
     private let edgeStatPS: MTLComputePipelineState
@@ -268,7 +248,6 @@ public final class StaticFixGPU {
             }
             flagsPS = try make("kFlags")
             blendPS = try make("kBlend")
-            markPS = try make("kMark")
             textPS = try make("kTextMv")
             edgeDownPS = try make("kEdgeDown")
             edgeStatPS = try make("kEdgeStat")
@@ -496,7 +475,7 @@ public final class StaticFixGPU {
     /// Repairs M in place. Returns nil on failure (M is then unchanged). With edge, the top and bottom edge rows are
     /// filled first (the checks and repairs after that see the filled M)
     public func run(previous p: CVPixelBuffer, current c: CVPixelBuffer, mid m: CVPixelBuffer, params: Params,
-                    beforePrevious pp: CVPixelBuffer? = nil, markers: [Marker] = [], texts: [Marker] = [],
+                    beforePrevious pp: CVPixelBuffer? = nil, texts: [Marker] = [],
                     edge: EdgeOptions? = nil) -> Counts? {
         var prm = params
         let w = CVPixelBufferGetWidth(m), h = CVPixelBufferGetHeight(m)
@@ -526,13 +505,8 @@ public final class StaticFixGPU {
                   let d = texture(m, plane: 1, format: .rg8Unorm, write: true, keep: &keep) else { return nil }
             pC = a; cC = b; mC = d
         }
-        var mks = Array(markers.prefix(Self.maxMarkers))
-        if !yuv { mks.removeAll() }  // markers are judged for 420v only (the CPU reads the chroma plane)
-        prm.useMk = mks.isEmpty ? 0 : 1
-        prm.mkCount = Int32(mks.count)
-        if mks.isEmpty { mks.append(Marker(x0: 0, y0: 0, x1: 0, y1: 0, dx: 0, dy: 0, ax: 0, ay: 0)) }
         var txs = Array(texts.prefix(Self.maxTexts))
-        if !yuv { txs.removeAll() }  // text rows too are judged for 420v only
+        if !yuv { txs.removeAll() }  // text rows are judged for 420v only (the CPU reads the chroma plane)
         prm.useTx = txs.isEmpty ? 0 : 1
         prm.txCount = Int32(txs.count)
         if txs.isEmpty { txs.append(Marker(x0: 0, y0: 0, x1: 0, y1: 0, dx: 0, dy: 0, ax: 0, ay: 0)) }
@@ -546,10 +520,9 @@ public final class StaticFixGPU {
         // after this see the filled M)
         encodeEdge(enc, &prm, pY: pY, pC: pC, cY: cY, cC: cC, mY: mY, mC: mC)
         enc.setComputePipelineState(flagsPS)
-        enc.setTextures([pY, pC, cY, cC, flags, ppY, mY, mC], range: 0..<8)
+        enc.setTextures([pY, pC, cY, cC, flags, ppY, mY], range: 0..<7)
         enc.setBytes(&prm, length: MemoryLayout<Params>.stride, index: 0)
         enc.setBuffer(counters, offset: 0, index: 1)
-        enc.setBytes(&mks, length: MemoryLayout<Marker>.stride * mks.count, index: 2)
         enc.setBytes(&txs, length: MemoryLayout<Marker>.stride * txs.count, index: 4)
         enc.setBuffer(repList, offset: 0, index: 5)
         enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
@@ -576,8 +549,7 @@ public final class StaticFixGPU {
         enc.setBuffer(counters, offset: 0, index: 1)
         enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
         if prm.useTx != 0 {
-            // One grid per row, as large as its halfway box, z = row index (after the static and change repair, before
-            // the markers are drawn)
+            // One grid per row, as large as its halfway box, z = row index (after the static and change repair)
             var tw = 0, th = 0
             for t in txs {
                 tw = max(tw, Int(t.x1 - t.x0))
@@ -590,26 +562,6 @@ public final class StaticFixGPU {
             enc.setBytes(&txs, length: MemoryLayout<Marker>.stride * txs.count, index: 4)
             enc.dispatchThreadgroups(MTLSize(width: (tw + 15) / 16, height: (th + 15) / 16, depth: txs.count), threadsPerThreadgroup: tg)
         }
-        if prm.useMk != 0 {
-            // One grid per marker, as large as (P box ∪ C box), z = marker index
-            var mw = 0, mh = 0
-            for m in mks {
-                mw = max(mw, Int(m.x1 - m.x0) + Int(abs(m.dx)))
-                mh = max(mh, Int(m.y1 - m.y0) + Int(abs(m.dy)))
-            }
-            enc.setComputePipelineState(markPS)
-            enc.setTextures([pY, pC, cY, cC, mY, mC, flags], range: 0..<7)
-            enc.setBytes(&prm, length: MemoryLayout<Params>.stride, index: 0)
-            enc.setBuffer(counters, offset: 0, index: 1)
-            enc.setBytes(&mks, length: MemoryLayout<Marker>.stride * mks.count, index: 2)
-            // Two passes: erase ghosts first, draw markers second (in one pass, one marker's ghost erasing could
-            // overwrite pixels another marker had drawn)
-            for pass in (prm.mkGhost != 0 ? 0 : 1)...1 {
-                var ps = Int32(pass)
-                enc.setBytes(&ps, length: MemoryLayout<Int32>.stride, index: 3)
-                enc.dispatchThreadgroups(MTLSize(width: (mw + 15) / 16, height: (mh + 15) / 16, depth: mks.count), threadsPerThreadgroup: tg)
-            }
-        }
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
@@ -619,7 +571,7 @@ public final class StaticFixGPU {
         if let cache { CVMetalTextureCacheFlush(cache, 0) }
         guard cb.status == .completed else { return nil }
         let n = counters.contents().assumingMemoryBound(to: UInt32.self)
-        var out = Counts(edge: Int(n[9]), stat: Int(n[0]), trans: Int(n[1]), sw: Int(n[2]), total: Int(n[3]), big: Int(n[4]), mark: Int(n[5]), text: Int(n[6]),
+        var out = Counts(edge: Int(n[9]), stat: Int(n[0]), trans: Int(n[1]), sw: Int(n[2]), total: Int(n[3]), big: Int(n[4]), text: Int(n[6]),
                          repTried: Int(n[7]), repMoving: Int(n[8]), kernelMS: (cb.gpuEndTime - cb.gpuStartTime) * 1000)
         edgeResults(prm, into: &out)
         return out
@@ -642,10 +594,6 @@ public final class StaticFixGPU {
         int swY; int swOutY; int swR;
         int countMin;
         int usePP;
-        int useMk; int mkCount;
-        int tealY; int tealCr; int tealCb;
-        int mkWhiteY; int mkGhost;
-        float mkE0; float mkE1;
         int useTx; int txCount;
         float txE0; float txE1;
         int txExplain;
@@ -780,10 +728,8 @@ public final class StaticFixGPU {
                        texture2d<uint, access::write> flags [[texture(4)]],
                        texture2d<float, access::read> ppY [[texture(5)]],
                        texture2d<float, access::read> mYr [[texture(6)]],
-                       texture2d<float, access::read> mCr [[texture(7)]],
                        constant Params& p [[buffer(0)]],
                        device atomic_uint* counters [[buffer(1)]],
-                       constant Mk* mk [[buffer(2)]],
                        constant Mk* tx [[buffer(4)]],
                        device uint* repList [[buffer(5)]],
                        uint2 gid [[thread_position_in_grid]],
@@ -835,30 +781,6 @@ public final class StaticFixGPU {
         bool inBox = p.useSw != 0 && x >= p.bx0 && x < p.bx1 && y >= p.by0 && y < p.by1;
         uint f = 0;
         if (inBox && ((p.swMaskP != 0 && textlike(tp, lx, ly, p)) || (p.swMaskC != 0 && textlike(tc, lx, ly, p)))) f |= 2;
-        if (p.useMk != 0) {
-            // Only around moving markers (the marker box and that box moved to C, with an 8-pixel margin):
-            // 8 = P cyan pixel, 16 = P white text pixel (dark outline within 7x7), 32 = M cyan ghost pixel (loose)
-            bool near = false;
-            for (int i = 0; i < p.mkCount; i++) {
-                Mk m = mk[i];
-                if (x >= min(m.x0, m.x0 + m.dx) - 8 && x < max(m.x1, m.x1 + m.dx) + 8 &&
-                    y >= min(m.y0, m.y0 + m.dy) - 8 && y < max(m.y1, m.y1 + m.dy) + 8) { near = true; break; }
-            }
-            if (near) {
-                float yp = float(tp[ly][lx]);
-                float2 c0 = CH(pC, x, y, p);
-                if (yp >= float(p.tealY) && c0.y <= float(p.tealCr) && c0.x >= float(p.tealCb)) f |= 8;
-                if (yp >= float(p.mkWhiteY) && abs(c0.x - 128.0) <= 22.0 && abs(c0.y - 128.0) <= 22.0) {
-                    half mn7 = tp[ly][lx];
-                    for (int j = -3; j <= 3; j++)
-                        for (int i = -3; i <= 3; i++) mn7 = min(mn7, tp[ly + j][lx + i]);
-                    if (float(mn7) <= float(p.mkWhiteY - 70)) f |= 16;
-                }
-                float ym = Y(mYr, x, y, p);
-                float2 cm = CH(mCr, x, y, p);
-                if (ym >= 90.0 && cm.y <= 116.0 && cm.x >= 112.0) f |= 32;
-            }
-        }
         // Around moving text rows (the P box and that box moved to C, with a 4-pixel margin): when the row's shift
         // explains the pixel (C pixel = P pixel before the shift, or P pixel = C pixel after the shift), it is not taken
         // as static (1) or as a subtitle-change letter (2). When a row moved a little, pixels where the P and C positions
@@ -2049,93 +1971,6 @@ public final class StaticFixGPU {
             mC.write(float4(mix(mc.rg, ct, w), 0, 1), uint2(q / 2));
         }
         if (abs(o - m0) * 255.0 > float(p.countMin)) atomic_fetch_add_explicit(&counters[6], 1u, memory_order_relaxed);
-    }
-
-    // Are any of the flag bits set within r of q
-    inline bool anyBits(texture2d<uint, access::read> flags, int2 q, int r, uint bits, constant Params& p) {
-        for (int j = -r; j <= r; j++)
-            for (int i = -r; i <= r; i++) {
-                int2 t = clamp(q + int2(i, j), int2(0), int2(p.w - 1, p.h - 1));
-                if ((flags.read(uint2(t)).r & bits) != 0u) return true;
-            }
-        return false;
-    }
-    inline bool inMk(int2 q, Mk m) { return q.x >= m.x0 && q.x < m.x1 && q.y >= m.y0 && q.y < m.y1; }
-
-    // 3: moving markers (420v only). One thread per pixel of (P box ∪ C box), z = marker index. pass 0 = erase ghosts,
-    // 1 = draw
-    kernel void kMark(texture2d<float, access::read> pY [[texture(0)]],
-                      texture2d<float, access::read> pC [[texture(1)]],
-                      texture2d<float, access::read> cY [[texture(2)]],
-                      texture2d<float, access::read> cC [[texture(3)]],
-                      texture2d<float, access::read_write> mY [[texture(4)]],
-                      texture2d<float, access::read_write> mC [[texture(5)]],
-                      texture2d<uint, access::read> flags [[texture(6)]],
-                      constant Params& p [[buffer(0)]],
-                      device atomic_uint* counters [[buffer(1)]],
-                      constant Mk* mk [[buffer(2)]],
-                      constant int& pass [[buffer(3)]],
-                      uint3 gid [[thread_position_in_grid]]) {
-        if (int(gid.z) >= p.mkCount) return;
-        Mk m = mk[gid.z];
-        int ux0 = min(m.x0, m.x0 + m.dx), uy0 = min(m.y0, m.y0 + m.dy);
-        int ux1 = max(m.x1, m.x1 + m.dx), uy1 = max(m.y1, m.y1 + m.dy);
-        int x = ux0 + int(gid.x), y = uy0 + int(gid.y);
-        if (x >= ux1 || y >= uy1 || x < 0 || y < 0 || x >= p.w || y >= p.h) return;
-        int2 q = int2(x, y);
-        int2 sa = q - int2(m.ax, m.ay);                       // where to read in P
-        int2 sb = q + int2(m.dx - m.ax, m.dy - m.ay);         // where to read in C
-        int2 lim = int2(p.w - 1, p.h - 1);
-        sa = clamp(sa, int2(0), lim);
-        sb = clamp(sb, int2(0), lim);
-        bool even = (x & 1) == 0 && (y & 1) == 0;
-        float m0 = mY.read(uint2(q)).r;
-        float o;
-        // Marker at the halfway position: the P marker shape (2 pixels around cyan, 1 pixel around white text)
-        bool inS = inMk(sa, m);
-        bool ft = inS && anyBits(flags, sa, 2, 8u, p);
-        bool fw = inS && !ft && anyBits(flags, sa, 1, 16u, p);
-        if (ft || fw) {
-            if (pass == 0) return;  // drawing happens in the second pass
-            float a = pY.read(uint2(sa)).r, b = cY.read(uint2(sb)).r;
-            float2 ca = pC.read(uint2(sa / 2)).rg, cb = cC.read(uint2(sb / 2)).rg;
-            float dd = abs(a - b) * 255.0 + 0.5 * 255.0 * (abs(ca.x - cb.x) + abs(ca.y - cb.y));
-            float wa = clamp((p.mkE1 - dd) / max(0.001, p.mkE1 - p.mkE0), 0.0, 1.0);
-            if (ft) {
-                // Cyan marker: the average where the two frames match, otherwise P (brings back a marker the
-                // interpolation erased)
-                o = a * (1.0 - 0.5 * wa) + b * 0.5 * wa;
-                mY.write(float4(o, 0, 0, 1), uint2(q));
-                if (even) mC.write(float4(ca * (1.0 - 0.5 * wa) + cb * 0.5 * wa, 0, 1), uint2(q / 2));
-            } else {
-                // White text (distance and the like): only where the two frames match, or both moved samples are bright
-                // text pixels (text moving with the marker, even if compression or a changing number makes it differ a
-                // little). Static subtitles and prompts caught in the box stay as they are, because the moved C sample
-                // is not text
-                float wy = float(p.mkWhiteY) / 255.0;
-                if (a >= wy && b >= wy) wa = max(wa, 1.0);
-                if (wa <= 0.0) return;
-                o = mix(m0, 0.5 * (a + b), wa);
-                mY.write(float4(o, 0, 0, 1), uint2(q));
-                if (even) {
-                    float4 mc = mC.read(uint2(q / 2));
-                    mC.write(float4(mix(mc.rg, 0.5 * (ca + cb), wa), 0, 1), uint2(q / 2));
-                }
-            }
-        } else {
-            // Ghost: at the P marker position (within 3 pixels) but not at the C marker position → C, the other way
-            // round → P. Only right around pixels that are cyan in M (1 pixel); replacing wider areas showed large
-            // patches of background from another moment when the camera turned fast
-            if (pass == 1 || p.mkGhost == 0) return;  // ghosts are erased in the first pass
-            int2 qc = q - int2(m.dx, m.dy);
-            bool inP = inMk(q, m) && anyBits(flags, q, 3, 24u, p);
-            bool inC = inMk(qc, m) && anyBits(flags, clamp(qc, int2(0), lim), 3, 24u, p);
-            if (inP == inC || !anyBits(flags, q, 1, 32u, p)) return;
-            o = inP ? cY.read(uint2(q)).r : pY.read(uint2(q)).r;
-            mY.write(float4(o, 0, 0, 1), uint2(q));
-            if (even) mC.write(inP ? cC.read(uint2(q / 2)) : pC.read(uint2(q / 2)), uint2(q / 2));
-        }
-        if (abs(o - m0) * 255.0 > float(p.countMin)) atomic_fetch_add_explicit(&counters[5], 1u, memory_order_relaxed);
     }
     """
 }

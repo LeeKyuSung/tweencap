@@ -603,8 +603,8 @@ final class AppModel: ObservableObject {
         }
         let errors = s.interpErrors > 0 ? loc(" · skipped errors \(s.interpErrors)", " · 넘긴 오류 \(s.interpErrors)") : ""
         let fixes = midFixEnabled
-            ? loc("scene cuts \(s.fixCuts) · text \(s.fixPixels) (pans \(s.fixTrans) · markers \(s.fixMarks) · moving text \(s.fixTexts) · subtitle changes \(s.fixSwitch))",
-                  "장면 전환 \(s.fixCuts) · 글자 \(s.fixPixels)(화면 이동 \(s.fixTrans) · 표시 \(s.fixMarks) · 글자 이동 \(s.fixTexts) · 자막 바뀜 \(s.fixSwitch))")
+            ? loc("scene cuts \(s.fixCuts) · text \(s.fixPixels) (pans \(s.fixTrans) · moving text \(s.fixTexts) · subtitle changes \(s.fixSwitch))",
+                  "장면 전환 \(s.fixCuts) · 글자 \(s.fixPixels)(화면 이동 \(s.fixTrans) · 글자 이동 \(s.fixTexts) · 자막 바뀜 \(s.fixSwitch))")
             : off
         let edges = loc(" · edge rows \(s.fixEdges)", " · 가장자리 줄 \(s.fixEdges)")
         if L10n.korean {
@@ -646,7 +646,7 @@ final class AppModel: ObservableObject {
                 "syphon": syphon != nil, "syphon_fps": syFps, "syphon_clients": sy?.hasClients ?? false,
                 "interp_errors": s.interpErrors, "mach_ports": machPortCount(),
                 "midfix": midFixEnabled, "fix_cut": s.fixCuts, "fix_px": s.fixPixels, "fix_trans": s.fixTrans,
-                "fix_mark": s.fixMarks, "fix_text": s.fixTexts, "fix_sw": s.fixSwitch, "fix_edge": s.fixEdges,
+                "fix_text": s.fixTexts, "fix_sw": s.fixSwitch, "fix_edge": s.fixEdges,
             ]
             if let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) {
                 h.write(data)

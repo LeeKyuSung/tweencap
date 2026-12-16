@@ -55,12 +55,11 @@ final class Pipeline: @unchecked Sendable {
         /// in-between frame is skipped
         var interpErrors = 0
         /// In-between frame repair (MidFixer) since the last call: replaced by the previous real frame at a scene cut,
-        /// text repaired per pixel, and among those: whole-picture pans (full-screen map) composited, moving markers
-        /// redrawn, moving text rows drawn, subtitle changes
+        /// text repaired per pixel, and among those: whole-picture pans (full-screen map) composited, moving text rows
+        /// drawn, subtitle changes
         var fixCuts = 0
         var fixPixels = 0
         var fixTrans = 0
-        var fixMarks = 0
         var fixTexts = 0
         var fixSwitch = 0
         /// In-between frames whose top and bottom edge rows were filled since the last call (the interpolation spoils them
@@ -256,7 +255,6 @@ final class Pipeline: @unchecked Sendable {
             counters.fixCuts = 0
             counters.fixPixels = 0
             counters.fixTrans = 0
-            counters.fixMarks = 0
             counters.fixTexts = 0
             counters.fixSwitch = 0
             counters.fixEdges = 0
@@ -335,8 +333,8 @@ final class Pipeline: @unchecked Sendable {
                 do {
                     let fixr = interp.width == w ? fixer : cutFixer
                     let fixOn = midFixEnabled
-                    // The repair's checks that need no in-between frame (scene cut, pan, subtitle change, moving markers
-                    // and text) run on the CPU while the interpolation runs
+                    // The repair's checks that need no in-between frame (scene cut, pan, subtitle change, moving text)
+                    // run on the CPU while the interpolation runs
                     var plan: MidFixer.PixelPlan?
                     let r: Interpolator.Result
                     if fixOn && fixr.options.method == .pixel {
@@ -375,7 +373,6 @@ final class Pipeline: @unchecked Sendable {
                             lock.withLock {
                                 counters.fixPixels += 1
                                 if rep.translated { counters.fixTrans += 1 }
-                                if rep.pxMark >= 30 { counters.fixMarks += 1 }
                                 if rep.pxText >= 30 { counters.fixTexts += 1 }
                                 if rep.switched { counters.fixSwitch += 1 }
                             }
