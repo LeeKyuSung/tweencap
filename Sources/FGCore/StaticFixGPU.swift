@@ -85,6 +85,11 @@ public final class StaticFixGPU {
         public var edgeDam: Int32 = 1, edgeWMean: Int32 = 1, edgeTail: Int32 = 1
         /// Static weight: include the window outside the picture (edge row only), use evidence against the move
         public var edgeSOut: Int32 = 1, edgeRefute: Int32 = 1
+        /// Row where the source weight ramp starts (the real frame's own last row is not used as a source), refutation verdicts weighted by
+        /// source trust, refutation over a 3x3 window, source HUD check over 3x3, and keeping the engine's pixel when everything is refuted
+        /// (EdgeOptions)
+        public var edgeRampS: Float = 1
+        public var edgeRefW: Int32 = 1, edgeRefWin: Int32 = 1, edgeHud3: Int32 = 1, edgeTailM: Int32 = 1
         /// Size of the list of pixels to search for moving repeated patterns (run sets it)
         public var repCap: Int32 = 0
         public init() {}
@@ -156,6 +161,25 @@ public final class StaticFixGPU {
         /// Static-source check: a source position that is static but not explained by the motion (static texture, or
         /// different from the same frame one more step along: HUD, minimap) is not used (shader eWin)
         public var sourceCheck = true
+        /// rampStart: the source weight ramp starts this many rows from the frame edge (at the source position). In captured real frames
+        /// the last row is darker than the row inside it (about 5 on average, up to 20 in places); a source reading it refuted a correct
+        /// moved value, and the fill fell back to an in-place value that happened to be dark in both frames. 1 leaves the last row out,
+        /// 0 keeps the earlier behaviour.
+        /// refuteWeighted: the verdict from the two moved sources disagreeing counts by the weaker source's weight; the rest comes from the
+        /// stronger source's own check one step further along the motion.
+        /// refuteWindow: refutation evidence is averaged over the 3x3 window centred on the pixel (single-pixel differences in textured
+        /// areas jumped across the thresholds and left scattered light and dark specks). Taking the best window around the pixel instead
+        /// brightened a one-row black bar at the edge, whose windows include the moving bright rows above it.
+        /// hudWindow: a source counts as a static overlay (HUD) when any pixel within its 3x3 is static and textured. A single pixel just
+        /// over the threshold carried a white HUD letter pixel onto a static background.
+        /// keepEngine: in the tail rows (where the engine does not read outside the picture: from the edge's vertical half motion plus the
+        /// bottom rows on, outside the rows with chroma pulled toward 0), when stillness, the moved value and both one-step checks are all
+        /// refuted and the engine's pixel shows no trace of reading 0 outside the picture (luma or a chroma plane more than detectPull
+        /// below every candidate), the engine's pixel is kept. Two layers moving differently inside one segment (a banner and a pillar in
+        /// front of it) mixed two disagreeing sources into a grey patch, while the engine had drawn the pillar edge correctly. Applied to
+        /// all fill rows, it brought back the engine's green rows in fast scenes.
+        public var rampStart: Float = 1
+        public var refuteWeighted = true, refuteWindow = true, hudWindow = true, keepEngine = true
         public init() {}
     }
     /// Start (distance from the edge) and height of the compared bands
@@ -226,6 +250,7 @@ public final class StaticFixGPU {
     /// (rgba32f), pull rows per chroma column, rows to fill per luma column (read by the CPU for reports)
     private var edgeSmall: MTLTexture?
     private var edgeStat: MTLTexture?
+    private var edgeHud: MTLTexture?
     private var edgeVol: MTLBuffer?
     private var edgeBand: MTLBuffer?
     private var edgeSel: MTLBuffer?
@@ -340,6 +365,11 @@ public final class StaticFixGPU {
         prm.edgeSOut = o.outWindow ? 1 : 0
         prm.edgeRefute = o.refute ? 1 : 0
         prm.edgeSrcChk = o.sourceCheck ? 1 : 0
+        prm.edgeRampS = o.rampStart
+        prm.edgeRefW = o.refuteWeighted ? 1 : 0
+        prm.edgeRefWin = o.refuteWindow ? 1 : 0
+        prm.edgeHud3 = o.hudWindow ? 1 : 0
+        prm.edgeTailM = o.keepEngine ? 1 : 0
         func tex(_ t: inout MTLTexture?, _ f: MTLPixelFormat, _ tw: Int, _ th: Int) -> Bool {
             if t?.width != tw || t?.height != th || t?.pixelFormat != f {
                 let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: f, width: tw, height: th, mipmapped: false)
@@ -355,10 +385,10 @@ public final class StaticFixGPU {
         }
         let nAll = 2 * bands.count * segN
         let cand = (2 * r4y + 1) * (2 * r4x + 1)
-        guard tex(&edgeSmall, .r32Float, w / 4, 6 * (k / 4)), tex(&edgeStat, .rgba16Float, w, 2 * k),
+        guard tex(&edgeSmall, .r32Float, w / 4, 6 * (k / 4)), tex(&edgeStat, .rgba16Float, w, 2 * k), tex(&edgeHud, .rg16Float, w, 2 * k),
               tex(&edgeMotion, .rg32Float, w, 2 * nm), tex(&edgeChroma, .rgba32Float, w / 2, 2 * (nm / 2)),
               buf(&edgeVol, nAll * cand * 4), buf(&edgeBand, 3 * nAll * 16), buf(&edgeSel, 2 * segN * 4),
-              buf(&edgeSeg, 4 * segN * 16, shared: true), buf(&edgeExt, 2 * (w / 2) * 4), buf(&edgeRows, 2 * w * 4, shared: true)
+              buf(&edgeSeg, 4 * segN * 16, shared: true), buf(&edgeExt, 2 * (w / 2) * 4), buf(&edgeRows, 4 * w * 4, shared: true)
         else { return false }
         prm.useEdge = 1
         return true
@@ -369,7 +399,7 @@ public final class StaticFixGPU {
     /// and pull → pull rows → rows to fill → fill (see the kEdge* shader comments)
     private func encodeEdge(_ enc: MTLComputeCommandEncoder, _ prm: inout Params, pY: MTLTexture, pC: MTLTexture, cY: MTLTexture, cC: MTLTexture,
                             mY: MTLTexture, mC: MTLTexture) {
-        guard prm.useEdge != 0, let small = edgeSmall, let stat = edgeStat, let vol = edgeVol, let band = edgeBand, let sel = edgeSel,
+        guard prm.useEdge != 0, let small = edgeSmall, let stat = edgeStat, let hud = edgeHud, let vol = edgeVol, let band = edgeBand, let sel = edgeSel,
               let seg = edgeSeg, let motion = edgeMotion, let chroma = edgeChroma, let ext = edgeExt, let rows = edgeRows else { return }
         let segN = Int(prm.edgeSegN), nb = Int(prm.edgeNBand), w = Int(prm.w), k = Int(prm.edgeK), nm = Int(prm.edgeNMax)
         var bands = Self.edgeBands
@@ -389,7 +419,7 @@ public final class StaticFixGPU {
         enc.setTextures([pY, cY, mY, small], range: 0..<4)
         enc.dispatchThreadgroups(g16(w / 4, Int(prm.edgeH4), 6), threadsPerThreadgroup: t16)
         enc.setComputePipelineState(edgeStatPS)
-        enc.setTextures([pY, cY, stat], range: 0..<3)
+        enc.setTextures([pY, cY, stat, hud], range: 0..<4)
         enc.dispatchThreadgroups(g16(w, k, 2), threadsPerThreadgroup: t16)
         enc.setComputePipelineState(edgeVolPS)
         enc.setTexture(small, index: 0)
@@ -405,7 +435,7 @@ public final class StaticFixGPU {
         enc.setTexture(motion, index: 0)
         enc.dispatchThreadgroups(g16(w, nm, 2), threadsPerThreadgroup: t16)
         enc.setComputePipelineState(edgeChromaPS)
-        enc.setTextures([pC, cC, mC, stat, motion, chroma, pY, cY], range: 0..<8)
+        enc.setTextures([pC, cC, mC, stat, motion, chroma, pY, cY, hud], range: 0..<9)
         enc.dispatchThreadgroups(g16(w / 2, nm / 2, 2), threadsPerThreadgroup: t16)
         enc.setComputePipelineState(edgeExtPS)
         enc.setTexture(chroma, index: 0)
@@ -414,7 +444,7 @@ public final class StaticFixGPU {
         enc.setTexture(motion, index: 0)
         enc.dispatchThreadgroups(g32(w), threadsPerThreadgroup: t32)
         enc.setComputePipelineState(edgeFillPS)
-        enc.setTextures([pY, cY, mY, mC, stat, motion, chroma], range: 0..<7)
+        enc.setTextures([pY, cY, mY, mC, stat, motion, chroma, pC, cC, hud], range: 0..<10)
         enc.dispatchThreadgroups(g16(w, nm, 2), threadsPerThreadgroup: t16)
     }
 
@@ -608,6 +638,7 @@ public final class StaticFixGPU {
         int edgeTol4; int edgeDetGap; int edgePersp; int edgeMed; int edgeDet; int edgeSrcChk;
         int edgeDam; int edgeWMean; int edgeTail;
         int edgeSOut; int edgeRefute;
+        float edgeRampS; int edgeRefW; int edgeRefWin; int edgeHud3; int edgeTailM;
         int repCap;
     };
     struct Mk { int x0; int y0; int x1; int y1; int dx; int dy; int ax; int ay; float g; int ix0; };
@@ -978,25 +1009,26 @@ public final class StaticFixGPU {
         float a = eQ(t.read(uint2(x0, y0)).r), b = eQ(t.read(uint2(x1, y0)).r), c = eQ(t.read(uint2(x0, y1)).r), q = eQ(t.read(uint2(x1, y1)).r);
         return mix(mix(a, b, u), mix(c, q, u), v);
     }
-    // Source weight: 1 if the source position (xx, dd) is inside the picture (ramping from 0 to 1 over edgeRamp rows at
-    // the edge), 0 if that position is static but not explained by the motion. Static is judged, as for the pixel being
-    // filled, by the 3x3 window containing it with the smallest P-C difference (a window straddling the border of a
-    // moving background would call a HUD outline moving). Not explained: that frame's 3x3 luma range exceeds edgeTex
-    // (static texture: HUD and minimap text) or, with mc, it differs by more than edgeTex from the same frame one more
-    // step along (position + s2: -2a in P, +2a in C; a moving flat area must look the same there for a static look to
-    // make sense). k = 0 for P, 1 for C
-    inline float eWin(texture2d<float, access::read> st, texture2d<float, access::read> img, float xx, float dd, int k, int e,
-                      float2 s2, bool mc, constant Params& p) {
-        float win = clamp((dd + 0.5) / p.edgeRamp, 0.0, 1.0) * ((xx >= 0.0 && xx <= float(p.w - 1)) ? 1.0 : 0.0);
+    // Source weight: 1 if the source position (xx, dd) is inside the picture (ramping from 0 to 1 over edgeRamp rows that start edgeRampS rows
+    // from the edge, so the real frame's own last row is not used as a source), 0 if that position is static but not explained by the motion.
+    // Static is judged, as for the pixel being filled, by the 3x3 window containing it with the smallest P-C difference (kEdgeStat writes that
+    // minimum to hud.g; a window straddling the border of a moving background would call a HUD outline moving). Not explained: a static
+    // textured pixel within its 3x3 (hud.r, edgeHud3; with that off, the frame's 3x3 luma range at the position above edgeTex: HUD and minimap
+    // text) or, with mc, a difference of more than edgeTex from the same frame one more step along (position + s2: -2a in P, +2a in C; a moving
+    // flat area must look the same there for a static look to make sense). k = 0 for P, 1 for C
+    inline float eWin(texture2d<float, access::read> st, texture2d<float, access::read> hud, texture2d<float, access::read> img,
+                      float xx, float dd, int k, int e, float2 s2, bool mc, constant Params& p) {
+        // The ramp starts edgeRampS rows from the edge (0 gives the earlier ramp)
+        float win = clamp((dd + 0.5 - p.edgeRampS) / p.edgeRamp, 0.0, 1.0) * ((xx >= 0.0 && xx <= float(p.w - 1)) ? 1.0 : 0.0);
         if (p.edgeSrcChk != 0 && win > 0.0) {
             int xi = int(rint(clamp(xx, 0.0, float(p.w - 1)))), di = int(rint(clamp(dd, 0.0, float(p.edgeK - 1))));
-            float smin = EBIG;
-            for (int j = -1; j <= 1; j++)
-                for (int i = -1; i <= 1; i++)
-                    smin = min(smin, st.read(uint2(clamp(xi + i, 0, p.w - 1), e * p.edgeK + clamp(di + j, 0, p.edgeK - 1))).x);
+            // Static overlay (HUD) within the 3x3 around the position (hud.r) and the smallest S over the 3x3 windows containing it (hud.g)
+            float2 hv = hud.read(uint2(xi, e * p.edgeK + di)).rg;
+            if (p.edgeHud3 != 0 && (uint(hv.x) & (k == 0 ? 1u : 2u)) != 0) return 0.0;
+            float smin = hv.y;
             if (smin <= p.edgeTau) {
                 float4 v = st.read(uint2(xi, e * p.edgeK + di));
-                if ((k == 0 ? v.y : v.z) > p.edgeTex) return 0.0;
+                if (p.edgeHud3 == 0 && (k == 0 ? v.y : v.z) > p.edgeTex) return 0.0;
                 float x2 = xx + s2.x, d2 = dd + s2.y;
                 if (mc && x2 >= 0.0 && x2 <= float(p.w - 1) && d2 >= 0.0 && d2 <= float(p.h - 1) &&
                     abs(eYbil(img, xx, dd, e, p) - eYbilH(img, x2, d2, e, p)) > p.edgeTex) return 0.0;
@@ -1004,17 +1036,15 @@ public final class StaticFixGPU {
         }
         return win;
     }
-    // Static weight of pixel x, d rows from the edge, from the 3x3 window containing it with the smallest P-C
-    // difference (S, 3x3 mean), so a static pixel next to a changed border is not pulled into motion by a window that
-    // straddles the border. A textured pixel (3x3 luma range above edgeTex in both frames: HUD and subtitle letters) is
-    // static on that alone. A flat pixel matches in place by chance easily (the same ground colour on a fast-moving
-    // map), so it is static only when the two moved sources disagree (dv = |P(x-a) - C(x+a)| above edgeTau) or there is
-    // only one source. The row at the edge also has a window half outside the picture (edgeSOut). Where the moved value
-    // can be checked (ver, dv from eWstAt), the moved side disagreeing edgeRatioLo to edgeRatioHi times more than the
-    // in-place side (smin, at least edgeTau) moves the weight toward static, for textured pixels too (edgeRefute: rows
-    // at a band border, whose 3x3 range includes the bright row next to them). hold gives the static weight of a
-    // textured pixel
-    inline float eWst(texture2d<float, access::read> st, int x, int d, int e, bool ver, float dv, bool hold, constant Params& p) {
+    // Static weight of pixel x, d rows from the edge, from the 3x3 window containing it with the smallest P-C difference (S, 3x3 mean), so a
+    // static pixel next to a changed border is not pulled into motion by a window that straddles the border. A textured pixel (3x3 luma range
+    // above edgeTex in both frames: HUD and subtitle letters) is static on that alone. A flat pixel matches in place by chance easily (the same
+    // ground colour on a fast-moving map), so it is static only when the two moved sources disagree (dv = |P(x-a) - C(x+a)| above edgeTau) or
+    // there is only one source. The row at the edge also has a window half outside the picture (edgeSOut). Where the moved value can be
+    // checked (ver, dv from eWstAt), the moved side disagreeing edgeRatioLo to edgeRatioHi times more than the in-place side (smin, at least
+    // edgeTau) moves the weight toward static, for textured pixels too (edgeRefute: rows at a band border, whose 3x3 range includes the bright
+    // row next to them). hold gives the static weight of a textured pixel
+    inline float eSmin(texture2d<float, access::read> st, int x, int d, int e, constant Params& p) {
         float smin = EBIG;
         for (int j = -1; j <= 1; j++)
             for (int i = -1; i <= 1; i++) {
@@ -1022,6 +1052,10 @@ public final class StaticFixGPU {
                 float4 v = st.read(uint2(clamp(x + i, 0, p.w - 1), e * p.edgeK + clamp(dj, 0, p.edgeK - 1)));
                 smin = min(smin, (dj < 0 && p.edgeSOut != 0) ? v.w : v.x);
             }
+        return smin;
+    }
+    inline float eWst(texture2d<float, access::read> st, int x, int d, int e, bool ver, float dv, bool hold, constant Params& p) {
+        float smin = eSmin(st, x, d, e, p);
         float r = p.edgeTauHi - p.edgeTau;
         float w0 = clamp((p.edgeTauHi - smin) / r, 0.0, 1.0);
         if (!ver) return w0;
@@ -1032,15 +1066,14 @@ public final class StaticFixGPU {
         float cmp = clamp((dv / max(smin, p.edgeTau) - p.edgeRatioLo) / (p.edgeRatioHi - p.edgeRatioLo), 0.0, 1.0);
         return max(tex ? w0 : g * w0, g * cmp);
     }
-    // Check of the moved value: with both sources, against each other (|P(x-a) - C(x+a)|); with only P, P one more step
-    // along (P(x-2a)) against C in place; with only C, C(x+2a) against P in place. If that position is outside the
-    // picture (or static texture), there is no check and the static weight alone decides (eWst).
-    // Sources agreeing with each other only confirm the moving content, not that this pixel shows it: the moved value
-    // is used only when this pixel's look in P and C is explained by the motion (P(x) and P(x-2a), or C(x) and C(x+2a),
-    // within edgeTex, with that position inside the picture and not static texture). Otherwise it may be covered (HUD)
-    // and keeps the static weight (hold)
-    inline float eWstAt(texture2d<float, access::read> st, texture2d<float, access::read> pY, texture2d<float, access::read> cY,
-                        int x, int d, int e, float2 a, float wP, float wC, constant Params& p) {
+    // Check of the moved value (when edgeRefW is off): with both sources, against each other (|P(x-a) - C(x+a)|); with only P, P one more step
+    // along (P(x-2a)) against C in place; with only C, C(x+2a) against P in place. If that position is outside the picture (or static texture),
+    // there is no check and the static weight alone decides (eWst). Sources agreeing with each other only confirm the moving content, not that
+    // this pixel shows it: the moved value is used only when this pixel's look in P and C is explained by the motion (P(x) and P(x-2a), or C(x)
+    // and C(x+2a), within edgeTex, with that position inside the picture and not static texture). Otherwise it may be covered (HUD) and keeps
+    // the static weight (hold)
+    inline float eWstAt(texture2d<float, access::read> st, texture2d<float, access::read> hud, texture2d<float, access::read> pY,
+                        texture2d<float, access::read> cY, int x, int d, int e, float2 a, float wP, float wC, constant Params& p) {
         bool ver = false, hold = false;
         float dv = 0.0;
         float2 n2 = float2(0.0);
@@ -1049,21 +1082,77 @@ public final class StaticFixGPU {
             dv = abs(eYbil(pY, float(x) - a.x, float(d) - a.y, e, p) - eYbil(cY, float(x) + a.x, float(d) + a.y, e, p));
             if (p.edgeRefute != 0) {
                 float xa = float(x) - 2.0 * a.x, da = float(d) - 2.0 * a.y, xb = float(x) + 2.0 * a.x, db = float(d) + 2.0 * a.y;
-                bool expl = eWin(st, pY, xa, da, 0, e, n2, false, p) > 0.0 &&
+                bool expl = eWin(st, hud, pY, xa, da, 0, e, n2, false, p) > 0.0 &&
                             abs(eYbil(pY, float(x), float(d), e, p) - eYbil(pY, xa, da, e, p)) <= p.edgeTex;
                 if (!expl)
-                    expl = eWin(st, cY, xb, db, 1, e, n2, false, p) > 0.0 &&
+                    expl = eWin(st, hud, cY, xb, db, 1, e, n2, false, p) > 0.0 &&
                            abs(eYbil(cY, float(x), float(d), e, p) - eYbil(cY, xb, db, e, p)) <= p.edgeTex;
                 hold = !expl;
             }
         } else if (p.edgeRefute != 0 && wP > 0.0) {
             float x2 = float(x) - 2.0 * a.x, d2 = float(d) - 2.0 * a.y;
-            if (eWin(st, pY, x2, d2, 0, e, n2, false, p) > 0.0) { ver = true; dv = abs(eYbil(cY, float(x), float(d), e, p) - eYbil(pY, x2, d2, e, p)); }
+            if (eWin(st, hud, pY, x2, d2, 0, e, n2, false, p) > 0.0) { ver = true; dv = abs(eYbil(cY, float(x), float(d), e, p) - eYbil(pY, x2, d2, e, p)); }
         } else if (p.edgeRefute != 0 && wC > 0.0) {
             float x2 = float(x) + 2.0 * a.x, d2 = float(d) + 2.0 * a.y;
-            if (eWin(st, cY, x2, d2, 1, e, n2, false, p) > 0.0) { ver = true; dv = abs(eYbil(pY, float(x), float(d), e, p) - eYbil(cY, x2, d2, e, p)); }
+            if (eWin(st, hud, cY, x2, d2, 1, e, n2, false, p) > 0.0) { ver = true; dv = abs(eYbil(pY, float(x), float(d), e, p) - eYbil(cY, x2, d2, e, p)); }
         }
         return eWst(st, x, d, e, ver, dv, hold, p);
+    }
+    // Evidence for checking the moved value at one pixel: source weights wP, wC and moved values vP, vC, the one-step checks (P side
+    // |C(x) - P(x-2a)|, C side |P(x) - C(x+2a)|) and whether those positions can be used, and whether the pixel's look in P and C is explained
+    // by the motion (expl in eWstAt)
+    struct EEv { float wP; float wC; float vP; float vC; float d1P; float d1C; uint fl; };
+    #define EV_BOTH 1u
+    #define EV_P2 2u
+    #define EV_C2 4u
+    #define EV_EXPL 8u
+    #define EV_D1 16u
+    inline EEv eEvid(texture2d<float, access::read> st, texture2d<float, access::read> hud, texture2d<float, access::read> pY,
+                     texture2d<float, access::read> cY, int x, int d, int e, float2 a, constant Params& p) {
+        EEv v;
+        float2 n2 = float2(0.0);
+        float xp = float(x) - a.x, dp = float(d) - a.y, xq = float(x) + a.x, dq = float(d) + a.y;
+        v.wP = eWin(st, hud, pY, xp, dp, 0, e, -2.0 * a, true, p);
+        v.wC = eWin(st, hud, cY, xq, dq, 1, e, 2.0 * a, true, p);
+        v.vP = eYbil(pY, xp, dp, e, p);
+        v.vC = eYbil(cY, xq, dq, e, p);
+        float pq = eYbil(pY, float(x), float(d), e, p), cq = eYbil(cY, float(x), float(d), e, p);
+        float x2 = float(x) - 2.0 * a.x, d2 = float(d) - 2.0 * a.y, x3 = float(x) + 2.0 * a.x, d3 = float(d) + 2.0 * a.y;
+        bool okP2 = eWin(st, hud, pY, x2, d2, 0, e, n2, false, p) > 0.0, okC2 = eWin(st, hud, cY, x3, d3, 1, e, n2, false, p) > 0.0;
+        float vP2 = eYbil(pY, x2, d2, e, p), vC2 = eYbil(cY, x3, d3, e, p);
+        v.d1P = abs(cq - vP2);
+        v.d1C = abs(pq - vC2);
+        bool sP = v.wP >= v.wC;
+        bool ok1 = sP ? okP2 : okC2, strong = sP ? v.wP > 0.0 : v.wC > 0.0;
+        v.fl = (v.wP > 0.0 && v.wC > 0.0 ? EV_BOTH : 0u) | (okP2 ? EV_P2 : 0u) | (okC2 ? EV_C2 : 0u) |
+               ((okP2 && abs(pq - vP2) <= p.edgeTex) || (okC2 && abs(cq - vC2) <= p.edgeTex) ? EV_EXPL : 0u) | (strong && ok1 ? EV_D1 : 0u);
+        return v;
+    }
+    // Verdicts: g goes from 0 to 1 as the disagreement x goes from edgeTau to edgeTauHi; c goes from 0 to 1 as x goes from edgeRatioLo to
+    // edgeRatioHi times the in-place disagreement smin (at least edgeTau)
+    inline float2 eVerdict(float x, float smin, constant Params& p) {
+        return float2(clamp((x - p.edgeTau) / (p.edgeTauHi - p.edgeTau), 0.0, 1.0),
+                      clamp((x / max(smin, p.edgeTau) - p.edgeRatioLo) / (p.edgeRatioHi - p.edgeRatioLo), 0.0, 1.0));
+    }
+    // Static weight with refutation verdicts weighted by source trust (edgeRefW): the verdict on the two sources disagreeing (pairX) counts by
+    // the weaker source's weight, the rest is the stronger source's one-step check (d1X); otherwise the rules of eWst. A source reading the
+    // frame's last rows (weight 0.1 to 0.6) refuted a correct moved value and the fill fell back to an in-place value that happened to be dark
+    // in both frames. w0, g and ver feed kEdgeFill's choice to keep the engine's pixel
+    inline float eWstV(texture2d<float, access::read> st, int x, int d, int e, EEv v, float pairX, float d1X,
+                       thread float& w0, thread float& g, thread bool& ver, constant Params& p) {
+        float smin = eSmin(st, x, d, e, p);
+        w0 = clamp((p.edgeTauHi - smin) / (p.edgeTauHi - p.edgeTau), 0.0, 1.0);
+        bool both = (v.fl & EV_BOTH) != 0, d1ok = (v.fl & EV_D1) != 0;
+        ver = both || d1ok;
+        g = 0.0;
+        if (!ver) return w0;
+        float fw = (both && d1ok) ? min(v.wP, v.wC) : (both ? 1.0 : 0.0);
+        float2 A = eVerdict(pairX, smin, p), B = eVerdict(d1X, smin, p);
+        g = fw * A.x + (1.0 - fw) * B.x;
+        float cmp = fw * A.y + (1.0 - fw) * B.y;
+        float4 s0 = st.read(uint2(x, e * p.edgeK + d));
+        bool tex = (s0.y > p.edgeTex && s0.z > p.edgeTex) || (both && (v.fl & EV_EXPL) == 0);
+        return max(tex ? w0 : g * w0, g * cmp);
     }
     inline float eMed3(float a, float b, float c) { return max(min(a, b), min(max(a, b), c)); }
     // Median (mean of the middle two for an even count, as numpy.median). Sorts a
@@ -1100,28 +1189,66 @@ public final class StaticFixGPU {
         sm.write(float4(s / 16.0, 0, 0, 0), uint2(x4, k * p.edgeH4 + r4));
     }
 
-    // For every pixel of the K edge rows: the 3x3 mean P-C difference at the same position (S, for the static test and
-    // weight) and the 3x3 luma range of P and of C (static-source test). Each 16x16 threadgroup reads the integer luma
-    // of its 18x18 area once into threadgroup memory
+    // For every pixel of the K edge rows: the 3x3 mean P-C difference at the same position (S, for the static test and weight) and the 3x3
+    // luma range of P and of C (static-source test). Each 16x16 threadgroup reads the integer luma of its area once into threadgroup memory.
+    // The same threadgroup writes the source HUD map (hud): r = whether a static (smallest S over the 3x3 windows containing it within
+    // edgeTau) textured (3x3 luma range above edgeTex) pixel lies within the 3x3 around the pixel (bit 1 textured in P, 2 in C), g = the
+    // smallest S over the 3x3 windows containing the pixel. eWin uses it to reject sources (edgeHud3) and reads S that way once instead of
+    // nine times. A single-pixel HUD test let a HUD letter pixel just over the threshold through, and it was carried onto a static background
+    // as a white dot. Threadgroup memory covers 3 pixels around the tile (22x22) to compute S 2 pixels around it (the half-precision value
+    // written to st, at positions clamped to edge rows [0, K-1] and columns [0, w-1])
     kernel void kEdgeStat(texture2d<float, access::read> pY [[texture(0)]],
                           texture2d<float, access::read> cY [[texture(1)]],
                           texture2d<float, access::write> st [[texture(2)]],
+                          texture2d<float, access::write> hud [[texture(3)]],
                           constant Params& p [[buffer(0)]],
                           uint3 gid [[thread_position_in_grid]],
                           uint3 tgp [[threadgroup_position_in_grid]],
                           uint3 lid [[thread_position_in_threadgroup]]) {
-        threadgroup float tA[18][18], tB[18][18];
-        int e = int(tgp.z), x0 = int(tgp.x) * 16 - 1, d0 = int(tgp.y) * 16 - 1;
-        for (int i = int(lid.y * 16 + lid.x); i < 18 * 18; i += 256) {
-            int r = i / 18, c = i % 18;
+        threadgroup float tA[22][22], tB[22][22];
+        threadgroup float tS[20][20];
+        threadgroup uchar tT[20][20];
+        threadgroup uchar tH[18][18];
+        threadgroup float tM[18][18];
+        int e = int(tgp.z), K = p.edgeK;
+        int xs = int(tgp.x) * 16, ds = int(tgp.y) * 16, x0 = xs - 3, d0 = ds - 3;
+        int li = int(lid.y * 16 + lid.x);
+        for (int i = li; i < 22 * 22; i += 256) {
+            int r = i / 22, c = i % 22;
             uint2 q = uint2(clamp(x0 + c, 0, p.w - 1), clamp(eRow(d0 + r, e, p), 0, p.h - 1));
             tA[r][c] = eQ(pY.read(q).r);
             tB[r][c] = eQ(cY.read(q).r);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = li; i < 400; i += 256) {
+            int r = i / 20, c = i % 20;
+            int xc = clamp(xs - 2 + c, 0, p.w - 1) - x0, dc = clamp(ds - 2 + r, 0, K - 1) - d0;
+            float s = 0, pmx = 0, pmn = 255, cmx = 0, cmn = 255;
+            for (int j = -1; j <= 1; j++)
+                for (int k = -1; k <= 1; k++) {
+                    float a = tA[dc + j][xc + k], b = tB[dc + j][xc + k];
+                    s += abs(a - b);
+                    pmx = max(pmx, a); pmn = min(pmn, a);
+                    cmx = max(cmx, b); cmn = min(cmn, b);
+                }
+            tS[r][c] = float(half(s / 9.0));
+            tT[r][c] = uchar((pmx - pmn > p.edgeTex ? 1u : 0u) | (cmx - cmn > p.edgeTex ? 2u : 0u));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = li; i < 324; i += 256) {
+            int r = i / 18, c = i % 18;
+            int xn = clamp(xs - 1 + c, 0, p.w - 1), dn = clamp(ds - 1 + r, 0, K - 1);
+            float smin = EBIG;
+            for (int j = -1; j <= 1; j++)
+                for (int k = -1; k <= 1; k++)
+                    smin = min(smin, tS[clamp(dn + j, 0, K - 1) - (ds - 2)][clamp(xn + k, 0, p.w - 1) - (xs - 2)]);
+            tH[r][c] = smin <= p.edgeTau ? tT[dn - (ds - 2)][xn - (xs - 2)] : uchar(0);
+            tM[r][c] = smin;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         int x = int(gid.x), d = int(gid.y);
-        if (x >= p.w || d >= p.edgeK || e > 1) return;
-        int lx = int(lid.x) + 1, ly = int(lid.y) + 1;
+        if (x >= p.w || d >= K || e > 1) return;
+        int lx = int(lid.x) + 3, ly = int(lid.y) + 3;
         float s = 0, pmx = 0, pmn = 255, cmx = 0, cmn = 255;
         for (int j = -1; j <= 1; j++)
             for (int i = -1; i <= 1; i++) {
@@ -1136,7 +1263,12 @@ public final class StaticFixGPU {
             for (int i = -1; i <= 1; i++) so += abs(tA[ly][lx + i] - tB[ly][lx + i]);
             so /= 3.0;
         }
-        st.write(float4(s / 9.0, pmx - pmn, cmx - cmn, so), uint2(x, e * p.edgeK + d));
+        st.write(float4(s / 9.0, pmx - pmn, cmx - cmn, so), uint2(x, e * K + d));
+        uint bits = 0;
+        for (int j = -1; j <= 1; j++)
+            for (int k = -1; k <= 1; k++)
+                bits |= uint(tH[clamp(d + j, 0, K - 1) - (ds - 1)][clamp(x + k, 0, p.w - 1) - (xs - 1)]);
+        hud.write(float4(float(bits), tM[d - (ds - 1)][x - (xs - 1)], 0, 0), uint2(x, e * K + d));
     }
 
     // Wide search at quarter size (one threadgroup = one segment, one band, one edge): in band b (edgeBandH rows from b
@@ -1155,8 +1287,10 @@ public final class StaticFixGPU {
                          constant int* bands [[buffer(10)]],
                          uint3 tg [[threadgroup_position_in_grid]],
                          uint li [[thread_index_in_threadgroup]]) {
-        threadgroup float tP[EV_ROWS][EV_COLS];
-        threadgroup float tC[EV_ROWS][EV_COLS];
+        // Quarter-size luma is a multiple of 1/16 (kEdgeDown), so 16 times it is an exact integer (half the threadgroup memory, so more
+        // threadgroups fit on a core; 0xFFFF outside the picture)
+        threadgroup ushort tP[EV_ROWS][EV_COLS];
+        threadgroup ushort tC[EV_ROWS][EV_COLS];
         threadgroup float tM[4][32];
         threadgroup uchar tMv[4][32];
         threadgroup float rc[256];
@@ -1176,8 +1310,8 @@ public final class StaticFixGPU {
             int r = i / cols, c = i % cols;
             int x = x0 - RX + c, rr = r0 - dlim + r;
             bool in = x >= 0 && x < w4;
-            tP[r][c] = in ? sm.read(uint2(x, oP + rr)).r : -1.0;
-            tC[r][c] = in ? sm.read(uint2(x, oC + rr)).r : -1.0;
+            tP[r][c] = in ? ushort(rint(16.0 * sm.read(uint2(x, oP + rr)).r)) : ushort(0xFFFF);
+            tC[r][c] = in ? ushort(rint(16.0 * sm.read(uint2(x, oC + rr)).r)) : ushort(0xFFFF);
         }
         for (int i = int(li); i < nr * nx; i += 256) {
             int r = i / nx, c = i % nx;
@@ -1215,8 +1349,9 @@ public final class StaticFixGPU {
                     float m = tM[r][c];
                     for (int k = 0; k < 5; k++) {
                         if (!cok[k]) continue;
-                        float a = tP[r + dlim - cad[k]][c + RX - cax[k]], q = tC[r + dlim + cad[k]][c + RX + cax[k]];
-                        if (a < 0.0 || q < 0.0) continue;
+                        ushort ua = tP[r + dlim - cad[k]][c + RX - cax[k]], uq = tC[r + dlim + cad[k]][c + RX + cax[k]];
+                        if (ua == 0xFFFF || uq == 0xFFFF) continue;
+                        float a = float(ua) * 0.0625, q = float(uq) * 0.0625;
                         csum[k] += abs(m - a) + abs(m - q);
                         ccnt[k]++;
                     }
@@ -1416,6 +1551,7 @@ public final class StaticFixGPU {
     // 0.5 steps (81 candidates), compared on the same rows of the band (every second pixel across) at moving pixels (S
     // above edgeTau) only. Candidates that compare less than half of the moving pixels or whose vertical half motion
     // damages the band are dropped; if all are dropped, the start stays
+    // (Splitting the band rows into 8 parts over 648 threads was tried and was slower.)
     kernel void kEdgeFine(texture2d<float, access::sample> pY [[texture(0)]],
                           texture2d<float, access::sample> cY [[texture(1)]],
                           texture2d<float, access::read> mY [[texture(2)]],
@@ -1573,11 +1709,13 @@ public final class StaticFixGPU {
         am.write(float4(a, 0, 0), uint2(x, e * p.edgeNMax + d));
     }
 
-    // Chroma fill value (per chroma sample, from the motion, source weights and static weight at the even luma
-    // position):
-    // P(x-a/2) and C(x+a/2) blended by source weight, then blended with the in-place mean by the static weight. Also
-    // the pull toward 0 (fill value - M, the smaller of Cb and Cr; both are large where the engine read outside the
-    // picture as 0)
+    // Chroma moved value and pull (per chroma sample, from the motion and source weights at the even luma position): P(x-a/2) and C(x+a/2)
+    // blended by source weight (the in-place mean without sources); kEdgeFill blends it with the in-place mean by that pixel's static weight.
+    // The pull toward 0 (fill value - M, the smaller of Cb and Cr; both are large where the engine read outside the picture as 0) uses a fill
+    // value from the single-pixel refutation (this shader runs over every row, so the windowed refutation would be heavy). For keeping the
+    // engine's pixel (edgeTailM) it also records whether either chroma plane of the engine's pixel is more than edgeDetC below every candidate
+    // (the same position in P and C, and the moved values inside the picture): a trace of reading 0 outside the picture. Requiring both planes
+    // missed green with only Cr pulled far
     kernel void kEdgeChroma(texture2d<float, access::read> pC [[texture(0)]],
                             texture2d<float, access::read> cC [[texture(1)]],
                             texture2d<float, access::read> mC [[texture(2)]],
@@ -1586,27 +1724,44 @@ public final class StaticFixGPU {
                             texture2d<float, access::write> ch [[texture(5)]],
                             texture2d<float, access::read> pY [[texture(6)]],
                             texture2d<float, access::read> cY [[texture(7)]],
+                            texture2d<float, access::read> hud [[texture(8)]],
                             constant Params& p [[buffer(0)]],
                             uint3 gid [[thread_position_in_grid]]) {
         int cx = int(gid.x), dc = int(gid.y), e = int(gid.z), nc = p.edgeNMax / 2;
         if (cx >= p.w / 2 || dc >= nc || e > 1) return;
         int x = 2 * cx, d = 2 * dc;
         float2 a = am.read(uint2(x, e * p.edgeNMax + d)).xy;
-        float xp = float(x) - a.x, dp = float(d) - a.y, xq = float(x) + a.x, dq = float(d) + a.y;
-        float wP = eWin(st, pY, xp, dp, 0, e, -2.0 * a, true, p), wC = eWin(st, cY, xq, dq, 1, e, 2.0 * a, true, p);
-        float wst = eWstAt(st, pY, cY, x, d, e, a, wP, wC, p);
+        float wP, wC, wst;
+        if (p.edgeRefW != 0 && p.edgeRefute != 0) {
+            EEv v = eEvid(st, hud, pY, cY, x, d, e, a, p);
+            wP = v.wP;
+            wC = v.wC;
+            float w0, g;
+            bool ver;
+            wst = eWstV(st, x, d, e, v, abs(v.vP - v.vC), v.wP >= v.wC ? v.d1P : v.d1C, w0, g, ver, p);
+        } else {
+            float xp = float(x) - a.x, dp = float(d) - a.y, xq = float(x) + a.x, dq = float(d) + a.y;
+            wP = eWin(st, hud, pY, xp, dp, 0, e, -2.0 * a, true, p);
+            wC = eWin(st, hud, cY, xq, dq, 1, e, 2.0 * a, true, p);
+            wst = eWstAt(st, hud, pY, cY, x, d, e, a, wP, wC, p);
+        }
         uint2 q = uint2(cx, eRowC(dc, e, p));
-        float2 sc = 0.5 * (eQ2(pC.read(q).rg) + eQ2(cC.read(q).rg));
-        float2 mv = sc;
+        float2 pc = eQ2(pC.read(q).rg), cc = eQ2(cC.read(q).rg);
+        float2 sc = 0.5 * (pc + cc);
+        float2 mv = sc, vp = float2(0.0), vq = float2(0.0);
         float ws = wP + wC;
         if (ws > 0.0) {
-            float2 vp = eCbil(pC, float(cx) - 0.5 * a.x, float(dc) - 0.5 * a.y, e, p);
-            float2 vq = eCbil(cC, float(cx) + 0.5 * a.x, float(dc) + 0.5 * a.y, e, p);
+            vp = eCbil(pC, float(cx) - 0.5 * a.x, float(dc) - 0.5 * a.y, e, p);
+            vq = eCbil(cC, float(cx) + 0.5 * a.x, float(dc) + 0.5 * a.y, e, p);
             mv = (vp * wP + vq * wC) / ws;
         }
         float2 nv = wst * sc + (1.0 - wst) * mv;
         float2 m = eQ2(mC.read(q).rg);
-        ch.write(float4(nv, min(nv.x - m.x, nv.y - m.y), 0), uint2(cx, e * nc + dc));
+        float2 lo = min(pc, cc);
+        if (wP > 0.0) lo = min(lo, vp);
+        if (wC > 0.0) lo = min(lo, vq);
+        float dmg = (m.x < lo.x - p.edgeDetC || m.y < lo.y - p.edgeDetC) ? 1.0 : 0.0;
+        ch.write(float4(mv, min(nv.x - m.x, nv.y - m.y), dmg), uint2(cx, e * nc + dc));
     }
 
     // How far the pull toward 0 reaches from the edge (per chroma column): the pull averaged over 5 chroma samples
@@ -1630,9 +1785,9 @@ public final class StaticFixGPU {
         ext[e * cw + cx] = last >= 0 ? 2 * last + 2 : 0;
     }
 
-    // Rows to fill per luma column: the larger of 1.5 x the vertical half motion at the edge + bottom rows (the damage
-    // tail) and the pull rows (largest within 16 pixels, averaged over 33 pixels, rounded up, + 2 rows, so they run on
-    // smoothly across), at most edgeNMax
+    // Rows to fill per luma column: the larger of 1.5 x the vertical half motion at the edge + bottom rows (the damage tail) and the pull rows
+    // (largest within 16 pixels, averaged over 33 pixels, rounded up, + 2 rows, so they run on smoothly across), at most edgeNMax. The pull rows
+    // are also written to the second half of rows (kEdgeFill keeps the engine's pixel only outside them)
     kernel void kEdgeRows(texture2d<float, access::read> am [[texture(0)]],
                           constant Params& p [[buffer(0)]],
                           device const int* ext [[buffer(13)]],
@@ -1641,7 +1796,7 @@ public final class StaticFixGPU {
         int x = int(gid.x), e = int(gid.y);
         if (x >= p.w || e > 1) return;
         float ad0 = am.read(uint2(x, e * p.edgeNMax)).y;
-        int n = min(p.edgeNMax, int(ceil(p.edgeKT * abs(ad0) - 0.001)) + eBot(e, p));
+        int n = min(p.edgeNMax, int(ceil(p.edgeKT * abs(ad0) - 0.001)) + eBot(e, p)), nd = 0;
         if (p.edgeDet != 0) {
             int cw = p.w / 2;
             float sum = 0;
@@ -1653,14 +1808,33 @@ public final class StaticFixGPU {
                 sum += float(mx);
             }
             float sm = sum / 33.0;
-            if (sm > 0.0) n = min(p.edgeNMax, max(n, int(ceil(sm)) + 2));
+            if (sm > 0.0) { nd = int(ceil(sm)) + 2; n = min(p.edgeNMax, max(n, nd)); }
         }
         rows[e * p.w + x] = n;
+        rows[2 * p.w + e * p.w + x] = nd;
     }
 
-    // Fill (pixel x, d rows from the edge, when d is within its column's rows to fill): P(x-a) and C(x+a) blended by
-    // source weight (the in-place mean if both are 0), then blended with the in-place mean (P+C)/2 by the static weight
-    // (eWst). Chroma: the pixel at an even row and column writes its chroma sample from kEdgeChroma
+    // Mean over the usable cells (bit) of the 3x3 window centred on the pixel inside kEdgeFill's threadgroup (16x16 pixels with evidence 1 pixel
+    // around), cells clamped into the picture as in the prototype's box3 (EBIG if none). Cell (r, c) = evidence at (x0 - 1 + c, d0 - 1 + r)
+    // clamped. The best window around the pixel is not used: a one-row black bar at the edge picked the moving bright rows above it and was
+    // brightened
+    #define EF_T 18
+    inline float eWinMean(threadgroup const float* t, threadgroup const uchar* fl, uint bit, int x, int d, int x0, int d0, int w, int nm) {
+        float sum = 0.0, n = 0.0;
+        for (int v = -1; v <= 1; v++)
+            for (int u = -1; u <= 1; u++) {
+                int k = (clamp(d + v, 0, nm - 1) - (d0 - 1)) * EF_T + (clamp(x + u, 0, w - 1) - (x0 - 1));
+                if ((fl[k] & bit) != 0) { sum += t[k]; n += 1.0; }
+            }
+        return n > 0.5 ? sum / n : EBIG;
+    }
+
+    // Fill (16x16 threadgroups of pixels x, d rows from the edge; only pixels within their column's rows to fill): P(x-a) and C(x+a) blended by
+    // source weight (the in-place mean if both are 0), then blended with the in-place mean (P+C)/2 by the static weight. Refutation verdicts are
+    // weighted by source trust (edgeRefW) and the refutation is the mean over the 3x3 window centred on the pixel (edgeRefWin, with the evidence
+    // 1 pixel around the tile kept in threadgroup memory). In the tail rows, when stillness, the moved value and both one-step checks are all
+    // refuted and the engine's pixel shows no trace of reading 0 outside the picture, the engine's pixel is kept (edgeTailM). Chroma: the pixel
+    // at an even row and column blends kEdgeChroma's moved chroma with the in-place mean by the same static weight
     kernel void kEdgeFill(texture2d<float, access::read> pY [[texture(0)]],
                           texture2d<float, access::read> cY [[texture(1)]],
                           texture2d<float, access::read_write> mY [[texture(2)]],
@@ -1668,34 +1842,104 @@ public final class StaticFixGPU {
                           texture2d<float, access::read> st [[texture(4)]],
                           texture2d<float, access::read> am [[texture(5)]],
                           texture2d<float, access::read> ch [[texture(6)]],
+                          texture2d<float, access::read> pC [[texture(7)]],
+                          texture2d<float, access::read> cC [[texture(8)]],
+                          texture2d<float, access::read> hud [[texture(9)]],
                           constant Params& p [[buffer(0)]],
                           device atomic_uint* counters [[buffer(1)]],
                           device const int* rows [[buffer(14)]],
-                          uint3 gid [[thread_position_in_grid]]) {
-        int x = int(gid.x), d = int(gid.y), e = int(gid.z);
-        if (x >= p.w || d >= p.edgeNMax || e > 1) return;
-        if (d >= rows[e * p.w + x]) return;
-        float2 a = am.read(uint2(x, e * p.edgeNMax + d)).xy;
-        float xp = float(x) - a.x, dp = float(d) - a.y, xq = float(x) + a.x, dq = float(d) + a.y;
-        float wP = eWin(st, pY, xp, dp, 0, e, -2.0 * a, true, p), wC = eWin(st, cY, xq, dq, 1, e, 2.0 * a, true, p);
+                          uint3 tg [[threadgroup_position_in_grid]],
+                          uint3 lid [[thread_position_in_threadgroup]]) {
+        threadgroup float tPair[EF_T * EF_T], tD1[EF_T * EF_T], tD1P[EF_T * EF_T], tD1C[EF_T * EF_T];
+        threadgroup float tWP[EF_T * EF_T], tWC[EF_T * EF_T], tVP[EF_T * EF_T], tVC[EF_T * EF_T];
+        threadgroup uchar tFl[EF_T * EF_T];
+        threadgroup atomic_uint tAny;
+        int e = int(tg.z), x0 = int(tg.x) * 16, d0 = int(tg.y) * 16, nm = p.edgeNMax;
+        int li = int(lid.y) * 16 + int(lid.x);
+        int x = x0 + int(lid.x), d = d0 + int(lid.y);
+        bool mine = e <= 1 && x < p.w && d < nm && d < rows[e * p.w + min(x, p.w - 1)];
+        if (li == 0) atomic_store_explicit(&tAny, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (mine) atomic_store_explicit(&tAny, 1u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (atomic_load_explicit(&tAny, memory_order_relaxed) == 0u) return;
+        bool refw = p.edgeRefW != 0 && p.edgeRefute != 0;
+        bool win = refw && p.edgeRefWin != 0;
+        if (win) {
+            for (int k = li; k < EF_T * EF_T; k += 256) {
+                int xx = clamp(x0 - 1 + k % EF_T, 0, p.w - 1), dd = clamp(d0 - 1 + k / EF_T, 0, nm - 1);
+                EEv v = eEvid(st, hud, pY, cY, xx, dd, e, am.read(uint2(xx, e * nm + dd)).xy, p);
+                tPair[k] = abs(v.vP - v.vC);
+                tD1[k] = v.wP >= v.wC ? v.d1P : v.d1C;
+                tD1P[k] = v.d1P;
+                tD1C[k] = v.d1C;
+                tWP[k] = v.wP; tWC[k] = v.wC; tVP[k] = v.vP; tVC[k] = v.vC;
+                tFl[k] = uchar(v.fl);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!mine) return;
+        float2 a = am.read(uint2(x, e * nm + d)).xy;
+        float wP, wC, vP, vC, wst, w0 = 0.0, g = 0.0, d1PX = 0.0, d1CX = 0.0;
+        bool ver = false;
+        uint fl = 0u;
+        if (win) {
+            int kc = (int(lid.y) + 1) * EF_T + int(lid.x) + 1;
+            EEv v;
+            v.wP = tWP[kc]; v.wC = tWC[kc]; v.vP = tVP[kc]; v.vC = tVC[kc]; v.d1P = tD1P[kc]; v.d1C = tD1C[kc]; v.fl = uint(tFl[kc]);
+            fl = v.fl;
+            float pairW = eWinMean(tPair, tFl, EV_BOTH, x, d, x0, d0, p.w, nm);
+            float d1W = eWinMean(tD1, tFl, EV_D1, x, d, x0, d0, p.w, nm);
+            d1PX = eWinMean(tD1P, tFl, EV_P2, x, d, x0, d0, p.w, nm);
+            d1CX = eWinMean(tD1C, tFl, EV_C2, x, d, x0, d0, p.w, nm);
+            wst = eWstV(st, x, d, e, v, pairW < EBIG ? pairW : tPair[kc], d1W < EBIG ? d1W : tD1[kc], w0, g, ver, p);
+            wP = v.wP; wC = v.wC; vP = v.vP; vC = v.vC;
+        } else if (refw) {
+            EEv v = eEvid(st, hud, pY, cY, x, d, e, a, p);
+            fl = v.fl;
+            d1PX = v.d1P;
+            d1CX = v.d1C;
+            wst = eWstV(st, x, d, e, v, abs(v.vP - v.vC), v.wP >= v.wC ? v.d1P : v.d1C, w0, g, ver, p);
+            wP = v.wP; wC = v.wC; vP = v.vP; vC = v.vC;
+        } else {
+            float xp = float(x) - a.x, dp = float(d) - a.y, xq = float(x) + a.x, dq = float(d) + a.y;
+            wP = eWin(st, hud, pY, xp, dp, 0, e, -2.0 * a, true, p);
+            wC = eWin(st, hud, cY, xq, dq, 1, e, 2.0 * a, true, p);
+            vP = 0.0; vC = 0.0;
+            if (wP + wC > 0.0) { vP = eYbil(pY, xp, dp, e, p); vC = eYbil(cY, xq, dq, e, p); }
+            wst = eWstAt(st, hud, pY, cY, x, d, e, a, wP, wC, p);
+        }
         uint2 q = uint2(x, eRow(d, e, p));
         float sv = 0.5 * (eQ(pY.read(q).r) + eQ(cY.read(q).r));
-        float mv = sv, ws = wP + wC, vp = 0.0, vq = 0.0;
-        if (ws > 0.0) {
-            vp = eYbil(pY, xp, dp, e, p);
-            vq = eYbil(cY, xq, dq, e, p);
-            mv = (vp * wP + vq * wC) / ws;
-        }
-        float wst = eWstAt(st, pY, cY, x, d, e, a, wP, wC, p);
+        float mv = sv, ws = wP + wC;
+        if (ws > 0.0) mv = (vP * wP + vC * wC) / ws;
         float v = wst * sv + (1.0 - wst) * mv;
         float m0 = eQ(mY.read(q).r);
+        float km = 0.0;
+        // Keep the engine's pixel only in the tail rows: not where the engine reads outside the picture (the edge's vertical half motion plus the
+        // bottom rows) nor in the pull rows (on all fill rows it brought back the engine's green rows in fast scenes), and not when the engine's
+        // luma or a chroma plane is more than edgeDetC below every candidate (a trace of reading 0 outside the picture)
+        int must = max(int(ceil(abs(am.read(uint2(x, e * nm)).y) - 0.001)) + eBot(e, p), rows[2 * p.w + e * p.w + x]);
+        float loY = min(eQ(pY.read(q).r), eQ(cY.read(q).r));
+        if (wP > 0.0) loY = min(loY, vP);
+        if (wC > 0.0) loY = min(loY, vC);
+        if (refw && p.edgeTailM != 0 && d >= must && m0 >= loY - p.edgeDetC && ch.read(uint2(x / 2, e * (nm / 2) + d / 2)).w < 0.5) {
+            float r = p.edgeTauHi - p.edgeTau;
+            float fP = (fl & EV_P2) != 0 ? clamp((d1PX - p.edgeTau) / r, 0.0, 1.0) : 1.0;
+            float fC = (fl & EV_C2) != 0 ? clamp((d1CX - p.edgeTau) / r, 0.0, 1.0) : 1.0;
+            km = min(min(1.0 - w0, ver ? g : 1.0), min(fP, fC));
+            v = km * m0 + (1.0 - km) * v;
+        }
         mY.write(float4(v / 255.0, 0, 0, 1), q);
         if (abs(v - m0) > float(p.countMin)) atomic_fetch_add_explicit(&counters[9], 1u, memory_order_relaxed);
         if ((x & 1) != 0 || (d & 1) != 0) return;
         int cx = x / 2, dc = d / 2;
-        if (dc >= p.edgeNMax / 2) return;
-        float2 nv = ch.read(uint2(cx, e * (p.edgeNMax / 2) + dc)).xy;
-        mC.write(float4(nv / 255.0, 0, 1), uint2(cx, eRowC(dc, e, p)));
+        if (dc >= nm / 2) return;
+        uint2 qc = uint2(cx, eRowC(dc, e, p));
+        float2 sc = 0.5 * (eQ2(pC.read(qc).rg) + eQ2(cC.read(qc).rg));
+        float2 nv = wst * sc + (1.0 - wst) * ch.read(uint2(cx, e * (nm / 2) + dc)).xy;
+        if (km > 0.0) nv = km * eQ2(mC.read(qc).rg) + (1.0 - km) * nv;
+        mC.write(float4(nv / 255.0, 0, 1), qc);
     }
 
     // Is a pixel of text fixed to the screen (static textured pixel) at q or 2 pixels away horizontally or vertically
