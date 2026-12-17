@@ -14,8 +14,8 @@ cd "$ROOT"
 
 NAME="Tweencap"
 BUNDLE_ID="${BUNDLE_ID:-kr.leekyusung.tweencap}"
-VERSION="0.1.4"
-BUILD_NUMBER="5"
+VERSION="0.1.5"
+BUILD_NUMBER="6"
 APP="$ROOT/build/$NAME.app"
 ENT="$ROOT/build/$NAME.entitlements"
 
