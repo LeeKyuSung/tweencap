@@ -90,6 +90,8 @@ public final class StaticFixGPU {
         /// (EdgeOptions)
         public var edgeRampS: Float = 1
         public var edgeRefW: Int32 = 1, edgeRefWin: Int32 = 1, edgeHud3: Int32 = 1, edgeTailM: Int32 = 1
+        /// Row and column steps of the refinement and column step of the coarse search (EdgeOptions)
+        public var edgeFRowSt: Int32 = 2, edgeFColSt: Int32 = 2, edgeVColSt: Int32 = 2
         /// Size of the list of pixels to search for moving repeated patterns (run sets it)
         public var repCap: Int32 = 0
         public init() {}
@@ -180,6 +182,13 @@ public final class StaticFixGPU {
         /// all fill rows, it brought back the engine's green rows in fast scenes.
         public var rampStart: Float = 1
         public var refuteWeighted = true, refuteWindow = true, hudWindow = true, keepEngine = true
+        /// GPU time. The refinement (kEdgeFine), which samples 16 band rows at every second pixel for each of 81 candidates, was the
+        /// heaviest part of the edge fill. fineRowStep: compare every this many band rows; fineColStep: of those pixels, every this many;
+        /// volColStep: compare every this many quarter-size columns in the coarse search (kEdgeVol). With all three at 2 the edge fill
+        /// takes about a third less GPU time on an M4 iMac, and on test footage the filled rows are as good as with 1 (green rows,
+        /// stairs, black bars, specks). 1 gives the earlier result. Exact rewrites (counting rows shared by bands once, splitting a
+        /// candidate's rows over more threads) were not faster
+        public var fineRowStep = 2, fineColStep = 2, volColStep = 2
         public init() {}
     }
     /// Start (distance from the edge) and height of the compared bands
@@ -370,6 +379,9 @@ public final class StaticFixGPU {
         prm.edgeRefWin = o.refuteWindow ? 1 : 0
         prm.edgeHud3 = o.hudWindow ? 1 : 0
         prm.edgeTailM = o.keepEngine ? 1 : 0
+        prm.edgeFRowSt = Int32(max(1, o.fineRowStep))
+        prm.edgeFColSt = Int32(max(1, o.fineColStep))
+        prm.edgeVColSt = Int32(max(1, o.volColStep))
         func tex(_ t: inout MTLTexture?, _ f: MTLPixelFormat, _ tw: Int, _ th: Int) -> Bool {
             if t?.width != tw || t?.height != th || t?.pixelFormat != f {
                 let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: f, width: tw, height: th, mipmapped: false)
@@ -638,7 +650,7 @@ public final class StaticFixGPU {
         int edgeTol4; int edgeDetGap; int edgePersp; int edgeMed; int edgeDet; int edgeSrcChk;
         int edgeDam; int edgeWMean; int edgeTail;
         int edgeSOut; int edgeRefute;
-        float edgeRampS; int edgeRefW; int edgeRefWin; int edgeHud3; int edgeTailM;
+        float edgeRampS; int edgeRefW; int edgeRefWin; int edgeHud3; int edgeTailM; int edgeFRowSt; int edgeFColSt; int edgeVColSt;
         int repCap;
     };
     struct Mk { int x0; int y0; int x1; int y1; int dx; int dy; int ax; int ay; float g; int ix0; };
@@ -1320,9 +1332,10 @@ public final class StaticFixGPU {
             tMv[r][c] = abs(a - q) > p.edgeTau4 ? 1 : 0;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        int nmov = 0;
+        // Columns every edgeVColSt (the moving pixel count and fraction too)
+        int vst = p.edgeVColSt, nmov = 0;
         for (int r = 0; r < nr; r++)
-            for (int c = 0; c < nx; c++) nmov += tMv[r][c];
+            for (int c = 0; c < nx; c += vst) nmov += tMv[r][c];
         int nxc = 2 * RX + 1, nc = (2 * RD + 1) * nxc;
         int idx = (e * p.edgeNBand + bi) * p.edgeSegN + s;
         device float* v = vol + idx * nc;
@@ -1344,7 +1357,7 @@ public final class StaticFixGPU {
         }
         if (act) {
             for (int r = 0; r < nr; r++)
-                for (int c = 0; c < nx; c++) {
+                for (int c = 0; c < nx; c += vst) {
                     if (tMv[r][c] == 0) continue;
                     float m = tM[r][c];
                     for (int k = 0; k < 5; k++) {
@@ -1390,7 +1403,7 @@ public final class StaticFixGPU {
         if (li == 0) {
             int i = ri[0];
             int nAll = 2 * p.edgeNBand * p.edgeSegN;
-            float4 o = float4(0, 0, EBIG, nx > 0 ? float(nmov) / float(nr * nx) : 0.0);
+            float4 o = float4(0, 0, EBIG, nx > 0 ? float(nmov) / float(nr * ((nx + vst - 1) / vst)) : 0.0);
             if (i >= 0) o.xyz = float3(float(4 * (i % nxc - RX)), float(4 * (i / nxc - RD)), rc[0]);
             band[idx] = o;
             // The band's lowest score and the mean score of the compared candidates (band weight in kEdgeSelect = mean
@@ -1551,7 +1564,9 @@ public final class StaticFixGPU {
     // 0.5 steps (81 candidates), compared on the same rows of the band (every second pixel across) at moving pixels (S
     // above edgeTau) only. Candidates that compare less than half of the moving pixels or whose vertical half motion
     // damages the band are dropped; if all are dropped, the start stays
-    // (Splitting the band rows into 8 parts over 648 threads was tried and was slower.)
+    // (Splitting the band rows into 8 parts over 648 threads was tried and was slower.) Band rows every edgeFRowSt and the compared
+    // pixels every edgeFColSt (EdgeOptions fineRowStep, fineColStep; 2 and 2 by default = 8 band rows at every fourth pixel).
+    // Choosing among 25 candidates one pixel apart first and then their 8 neighbours was slower (two passes)
     kernel void kEdgeFine(texture2d<float, access::sample> pY [[texture(0)]],
                           texture2d<float, access::sample> cY [[texture(1)]],
                           texture2d<float, access::read> mY [[texture(2)]],
@@ -1577,9 +1592,10 @@ public final class StaticFixGPU {
             tMv[r][c] = (x < p.w && float(st.read(uint2(xc, e * p.edgeK + d)).r) > p.edgeTau) ? 1 : 0;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        int tot = 0;
-        for (int r = 0; r < bh; r++)
-            for (int c = 0; c < nx; c++) tot += tMv[r][c];
+        // Band rows every edgeFRowSt and compared pixels every edgeFColSt (the moving pixel count too)
+        int rst = p.edgeFRowSt, cst = p.edgeFColSt, tot = 0;
+        for (int r = 0; r < bh; r += rst)
+            for (int c = 0; c < nx; c += cst) tot += tMv[r][c];
         int nAll = 2 * p.edgeNBand * p.edgeSegN, idx = (e * p.edgeNBand + bi) * p.edgeSegN + s;
         float4 c0 = band[idx];
         float dl = eDMax(b, e, p);
@@ -1589,10 +1605,10 @@ public final class StaticFixGPU {
             float ax = c0.x + 0.5 * float(int(li) % 9 - 4), ad = c0.y + 0.5 * float(int(li) / 9 - 4);
             float sum = 0;
             int cnt = 0;
-            for (int r = 0; r < bh; r++) {
+            for (int r = 0; r < bh; r += rst) {
                 float d = float(b + r);
                 float yp = eRowF(d - ad, e, p), yq = eRowF(d + ad, e, p);
-                for (int c = 0; c < nx; c++) {
+                for (int c = 0; c < nx; c += cst) {
                     if (tMv[r][c] == 0) continue;
                     float x = float(x0 + 2 * c), xp = x - ax, xq = x + ax;
                     if (xp < 0.0 || xq < 0.0 || xp > float(p.w - 1) || xq > float(p.w - 1)) continue;
