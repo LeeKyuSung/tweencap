@@ -1,5 +1,7 @@
 # Tweencap
 
+Website: <https://tweencap.leekyusung.kr/>
+
 Tweencap is a macOS app that shows 30 fps console games at 60 fps. It takes the picture from a capture card, makes an
 in-between frame for every pair of real frames, and shows the result in a window. It can also send the 60 fps picture
 to OBS, so you can stream or record it.
@@ -30,6 +32,8 @@ are trademarks of their owners. Tweencap is not affiliated with Sony, Apple or t
 ---
 
 ## 한국어
+
+사이트: <https://tweencap.leekyusung.kr/ko/>
 
 Tweencap은 30fps로 도는 콘솔 게임을 맥에서 60fps로 보여 주는 앱입니다. 캡처보드로 받은 화면에서 진짜 프레임 두 장
 사이마다 새 프레임을 만들어 창에 보여 줍니다. 60fps 화면을 OBS로 보내 방송·녹화에도 쓸 수 있습니다.
