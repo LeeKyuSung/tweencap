@@ -62,8 +62,8 @@ there, and the 7-day trial starts only when you press **Try for 7 Days**. Nothin
 
 ### Your key
 
-- After the purchase you get an email. Click **Access purchase** in it to see your key, then enter the key under
-  **Settings → Glitch Repair → Enter Key…**
+- After the purchase you get an email. Click **Access purchase** in it to see your key. If some time has passed, you
+  first enter a code sent to your email. Then enter the key under **Settings → Glitch Repair → Enter Key…**
 - One key works on two Macs. To move it, choose **Remove from This Mac…** in settings, or remove the old Mac on your
   purchase page.
 - The key keeps working without an internet connection once it has been entered.
